@@ -1,0 +1,23 @@
+[package]
+name = "qw-btc-cli"
+description = "Offline Bitcoin post-quantum auditing (BIP-362), BIP-360 v0.12.1 P2MR tooling, and PQC migration cost benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "qw-btc-cli"
+path = "src/main.rs"
+
+[dependencies]
+qw-common = { workspace = true }
+qw-crypto = { workspace = true }
+qw-chain-btc = { workspace = true }
+qw-risk-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "qw-wasm"
+description = "WASM compilation target for QNexora core crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qw-common = { workspace = true }
+qw-crypto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+getrandom = { version = "0.2", features = ["js"] }
+
+[lints]
+workspace = true

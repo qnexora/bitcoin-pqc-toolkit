@@ -1,0 +1,293 @@
+//! Offline Bitcoin portfolio auditing under BIP-362 (Draft PR #2294).
+//!
+//! Reads a local list of Bitcoin addresses or raw `scriptPubKey` hex strings
+//! without making any network requests or touching private keys, classifies
+//! each entry under BIP-362 (fail-closed), and estimates transitional
+//! migration vsize and fee budgets.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::Serialize;
+
+use qw_risk_engine::analyzer::detect_address_type;
+use qw_risk_engine::bip362::{
+    BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass, classify_address_analysis,
+    classify_script_pubkey,
+};
+use qw_risk_engine::model::AddressAnalysis;
+
+/// Representative virtual size (vB) of a 1-in-1-out transitional consolidation
+/// spend to a fresh, never-spent P2WPKH output.
+pub const TRANSITIONAL_P2WPKH_SWEEP_VBYTES: u64 = 110;
+
+/// Representative virtual size (vB) of a 1-in-1-out BIP-360 depth-1 P2MR spend
+/// using a classical BIP-340 Schnorr leaf (34B script + 33B control block + 64B sig).
+pub const BIP360_SCHNORR_P2MR_VBYTES: u64 = 152;
+
+/// Parsed line from an offline address/script inventory file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditInputRow {
+    /// Address string or `script:<hex>` entry.
+    pub target: String,
+    /// Optional known spend status from the user's local node/ledger export.
+    pub spent_before: Option<bool>,
+}
+
+/// Per-entry offline audit result.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEntry {
+    pub target: String,
+    pub detected_type: String,
+    pub bip362: Bip362Classification,
+}
+
+/// Fee budget estimate for sweeping all `EXPOSED_AT_REST` entries.
+#[derive(Debug, Clone, Serialize)]
+pub struct SweepCostEstimate {
+    pub exposed_at_rest_count: usize,
+    pub undetermined_count: usize,
+    pub transitional_p2wpkh_total_vbytes: u64,
+    pub fee_rates_sat_vb: [u64; 3],
+    pub transitional_fees_sats: [u64; 3],
+    pub bip360_schnorr_total_vbytes: u64,
+    pub bip360_schnorr_fees_sats: [u64; 3],
+}
+
+/// Complete offline portfolio audit summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct OfflineAuditReport {
+    pub spec_version: &'static str,
+    pub total_entries: usize,
+    pub counts_by_class: BTreeMap<String, usize>,
+    pub sweep_estimate: SweepCostEstimate,
+    pub entries: Vec<AuditEntry>,
+}
+
+/// Parse an offline inventory file.
+///
+/// Format: one entry per line; blank lines and `#` comments are ignored.
+/// Optional second comma-separated column: `spent` / `true` or `unspent` / `false`.
+/// Raw scripts may be prefixed with `script:`.
+#[must_use]
+pub fn parse_inventory(input: &str) -> Vec<AuditInputRow> {
+    let mut rows = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, ',');
+        let target = parts.next().unwrap_or("").trim();
+        if target.is_empty() {
+            continue;
+        }
+        // Skip common CSV header rows.
+        if target.eq_ignore_ascii_case("address") || target.eq_ignore_ascii_case("target") {
+            continue;
+        }
+        let spent_before = parts.next().and_then(|flag| {
+            let f = flag.trim().to_ascii_lowercase();
+            match f.as_str() {
+                "spent" | "true" | "1" | "yes" | "exposed" => Some(true),
+                "unspent" | "false" | "0" | "no" => Some(false),
+                _ => None,
+            }
+        });
+        rows.push(AuditInputRow {
+            target: target.to_string(),
+            spent_before,
+        });
+    }
+    rows
+}
+
+/// Classify a single address or raw `script:<hex>` target offline.
+///
+/// # Errors
+/// Returns an error if a `script:` target contains invalid hex bytes.
+pub fn classify_single_target(
+    target: &str,
+    spent_before: Option<bool>,
+) -> Result<AuditEntry, String> {
+    if let Some(hex_str) = target
+        .strip_prefix("script:")
+        .or_else(|| target.strip_prefix("SCRIPT:"))
+    {
+        let cleaned = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
+        let bytes = hex::decode(cleaned)
+            .map_err(|e| format!("invalid scriptPubKey hex '{target}': {e}"))?;
+        let bip362 = classify_script_pubkey(&bytes, spent_before);
+        return Ok(AuditEntry {
+            target: target.to_string(),
+            detected_type: format!("RawScript({}B)", bytes.len()),
+            bip362,
+        });
+    }
+
+    let address_type = detect_address_type(target);
+    let data_complete = spent_before.is_some();
+    let public_key_exposed =
+        address_type.exposes_pubkey_at_creation() || spent_before == Some(true);
+    let analysis = AddressAnalysis {
+        address: target.to_string(),
+        address_type,
+        public_key_exposed,
+        reuse_count: u32::from(spent_before == Some(true)),
+        balance_sats: 0,
+        dormancy_days: 0,
+        tx_count: u32::from(spent_before == Some(true)),
+        defi_interaction_count: 0,
+        has_locked_defi_funds: false,
+        data_complete,
+    };
+    let bip362 = classify_address_analysis(&analysis);
+    Ok(AuditEntry {
+        target: target.to_string(),
+        detected_type: format!("{address_type:?}"),
+        bip362,
+    })
+}
+
+/// Audit a batch of offline rows and compute fee/vsize sweep estimates.
+///
+/// # Errors
+/// Returns an error if any `script:` row has invalid hex.
+pub fn run_offline_audit(
+    rows: &[AuditInputRow],
+    fee_rates: [u64; 3],
+) -> Result<OfflineAuditReport, String> {
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut exposed_at_rest_count = 0usize;
+    let mut undetermined_count = 0usize;
+
+    for row in rows {
+        let entry = classify_single_target(&row.target, row.spent_before)?;
+        match entry.bip362.class {
+            Bip362ExposureClass::ExposedAtRest => exposed_at_rest_count += 1,
+            Bip362ExposureClass::Undetermined => undetermined_count += 1,
+            Bip362ExposureClass::ExposedOnSpend | Bip362ExposureClass::NotExposed => {}
+        }
+        *counts
+            .entry(entry.bip362.class.as_str().to_string())
+            .or_insert(0) += 1;
+        entries.push(entry);
+    }
+
+    let n = exposed_at_rest_count as u64;
+    let transitional_vbytes = n.saturating_mul(TRANSITIONAL_P2WPKH_SWEEP_VBYTES);
+    let bip360_vbytes = n.saturating_mul(BIP360_SCHNORR_P2MR_VBYTES);
+
+    let sweep_estimate = SweepCostEstimate {
+        exposed_at_rest_count,
+        undetermined_count,
+        transitional_p2wpkh_total_vbytes: transitional_vbytes,
+        fee_rates_sat_vb: fee_rates,
+        transitional_fees_sats: [
+            transitional_vbytes.saturating_mul(fee_rates[0]),
+            transitional_vbytes.saturating_mul(fee_rates[1]),
+            transitional_vbytes.saturating_mul(fee_rates[2]),
+        ],
+        bip360_schnorr_total_vbytes: bip360_vbytes,
+        bip360_schnorr_fees_sats: [
+            bip360_vbytes.saturating_mul(fee_rates[0]),
+            bip360_vbytes.saturating_mul(fee_rates[1]),
+            bip360_vbytes.saturating_mul(fee_rates[2]),
+        ],
+    };
+
+    Ok(OfflineAuditReport {
+        spec_version: BIP362_SPEC_REF,
+        total_entries: entries.len(),
+        counts_by_class: counts,
+        sweep_estimate,
+        entries,
+    })
+}
+
+/// Render an [`OfflineAuditReport`] as a self-contained Markdown report.
+#[must_use]
+pub fn render_audit_markdown(report: &OfflineAuditReport) -> String {
+    let mut md = String::with_capacity(2048);
+    let _ = writeln!(md, "# Offline Bitcoin BIP-362 Exposure Audit");
+    let _ = writeln!(md);
+    let _ = writeln!(md, "- Classification standard: `{}`", report.spec_version);
+    let _ = writeln!(
+        md,
+        "- Mode: **100% offline** (no network calls, no private keys)"
+    );
+    let _ = writeln!(md, "- Total entries audited: **{}**", report.total_entries);
+    let _ = writeln!(md);
+    let _ = writeln!(md, "## Summary by BIP-362 Exposure Class");
+    let _ = writeln!(md);
+    let _ = writeln!(md, "| BIP-362 Class | Count |");
+    let _ = writeln!(md, "|---|---:|");
+    for (class, count) in &report.counts_by_class {
+        let _ = writeln!(md, "| `{class}` | {count} |");
+    }
+    let _ = writeln!(md);
+
+    let est = &report.sweep_estimate;
+    let _ = writeln!(md, "## Migration Cost Estimate (`EXPOSED_AT_REST` Entries)");
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "- Immediate sweep candidates (`EXPOSED_AT_REST`): **{}**",
+        est.exposed_at_rest_count
+    );
+    let _ = writeln!(
+        md,
+        "- Needs local node/history check (`UNDETERMINED`): **{}**",
+        est.undetermined_count
+    );
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "| Target Path | Total vBytes | Economy ({} sat/vB) | Standard ({} sat/vB) | Priority ({} sat/vB) |",
+        est.fee_rates_sat_vb[0], est.fee_rates_sat_vb[1], est.fee_rates_sat_vb[2]
+    );
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|");
+    let _ = writeln!(
+        md,
+        "| Transitional fresh P2WPKH (~{} vB/input, executable TODAY) | {} | {} sats | {} sats | {} sats |",
+        TRANSITIONAL_P2WPKH_SWEEP_VBYTES,
+        est.transitional_p2wpkh_total_vbytes,
+        est.transitional_fees_sats[0],
+        est.transitional_fees_sats[1],
+        est.transitional_fees_sats[2],
+    );
+    let _ = writeln!(
+        md,
+        "| Future BIP-360 v0.12.1 P2MR Schnorr (~{} vB/input, awaits activation) | {} | {} sats | {} sats | {} sats |",
+        BIP360_SCHNORR_P2MR_VBYTES,
+        est.bip360_schnorr_total_vbytes,
+        est.bip360_schnorr_fees_sats[0],
+        est.bip360_schnorr_fees_sats[1],
+        est.bip360_schnorr_fees_sats[2],
+    );
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## Per-Entry Classification");
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "| Target | Detected Type | BIP-362 Class | Action Today |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|");
+    for e in &report.entries {
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | `{}` | {} |",
+            e.target, e.detected_type, e.bip362.class, e.bip362.action_today
+        );
+    }
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "> **Honest boundary:** Offline classification only inspects address/script format \
+         and caller-supplied spend flags. Hash-commitment outputs without a spend flag are \
+         reported fail-closed as `UNDETERMINED`. BIP-360 / BIP-362 are draft proposals."
+    );
+    md
+}

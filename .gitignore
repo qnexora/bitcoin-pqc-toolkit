@@ -1,0 +1,52 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local agent / personal configs (never commit)
+.claude/
+.agents/
+.codex/
+CLAUDE.md.bak
+
+# Python
+ai/__pycache__/
+ai/.venv/
+*.pyc
+
+# Docker
+docker-compose.override.yml
+
+# Test artifacts
+*.profraw
+coverage/
+lcov.info
+
+# Keys, secrets & build libs (NEVER commit)
+*.pem
+*.key
+*.p12
+*.pfx
+*.credentials
+*.secret
+test-privatekey.txt
+
+# Internal operations & private drafts (not committed)
+ops/
+docs/architecture-progress-review-2026-05-07.md
+docs/launch-copy-2026-07.md

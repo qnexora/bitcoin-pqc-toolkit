@@ -1,0 +1,17 @@
+# Sample offline Bitcoin inventory for `qw-btc-cli audit-file`
+# Format: <address | script:<hex>>[,spent|unspent]
+address,status
+# Legacy P2PKH with known prior spend -> EXPOSED_AT_REST
+1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa,spent
+# Taproot (P2TR) embeds tweaked x-only pubkey at creation -> EXPOSED_AT_REST
+bc1p92aslsnseq786wxfk3ekra90ds9ku47qttupfjsqmmj4z82xdq4q3rr58u,unspent
+# Fresh never-spent Native SegWit (P2WPKH) -> EXPOSED_ON_SPEND
+bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4,unspent
+# Hash-commitment address without spend history -> fail-closed UNDETERMINED
+bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4
+# Raw P2PK compressed scriptPubKey (0x21 <33B pubkey> OP_CHECKSIG) -> EXPOSED_AT_REST
+script:21024242424242424242424242424242424242424242424242424242424242424242ac,unspent
+# Raw P2MR SegWit v2 scriptPubKey (BIP-360) -> EXPOSED_ON_SPEND (until PQ opcodes activate)
+script:5220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,unspent
+# Provably unspendable OP_RETURN -> NOT_EXPOSED
+script:6a04deadbeef

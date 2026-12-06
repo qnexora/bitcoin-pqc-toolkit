@@ -1,0 +1,385 @@
+//! Offline Bitcoin Post-Quantum Toolkit (`qw-btc-cli`).
+//!
+//! Zero-network, zero-private-key-upload command-line toolkit for:
+//! - BIP-362 output/address exposure classification (`classify`, `audit-file`)
+//! - BIP-360 Draft v0.12.1 P2MR address/tree verification (`p2mr`)
+//! - Reproducible NIST PQC signature & Bitcoin migration benchmarks (`benchmark`)
+
+pub mod audit;
+pub mod bench;
+
+use std::fs;
+use std::io::Write;
+
+use qw_chain_btc::address::{
+    build_p2mr_script_pubkey, decode_p2mr_address, default_p2mr_tree,
+    generate_p2mr_address_from_merkle_root, verify_merkle_proof,
+};
+use qw_common::algorithm::Algorithm;
+use qw_common::types::PublicKey;
+
+use crate::audit::{
+    classify_single_target, parse_inventory, render_audit_markdown, run_offline_audit,
+};
+use crate::bench::{render_benchmark_markdown, run_benchmarks};
+
+const USAGE: &str = "\
+qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362), BIP-360 v0.12.1 & PQC Benchmark Toolkit
+
+USAGE:
+  qw-btc-cli classify <address | script:<hex>> [--spent | --unspent] [--json]
+  qw-btc-cli audit-file <path> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
+  qw-btc-cli p2mr check-addr <bc1z... | tb1z...>
+  qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network mainnet|testnet]
+  qw-btc-cli benchmark [--iterations <N>] [--slow-iterations <M>] [--json | --markdown]
+  qw-btc-cli help
+";
+
+/// Execute the CLI with explicit arguments and output sink (for testability).
+///
+/// # Errors
+/// Returns a human-readable error message on invalid usage or I/O failure.
+pub fn run<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
+        return Ok(());
+    };
+
+    match cmd {
+        "help" | "-h" | "--help" => {
+            writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "classify" => cmd_classify(&args[1..], out),
+        "audit-file" => cmd_audit_file(&args[1..], out),
+        "p2mr" => cmd_p2mr(&args[1..], out),
+        "benchmark" => cmd_benchmark(&args[1..], out),
+        other => Err(format!(
+            "unknown subcommand '{other}'. Run `qw-btc-cli help` for usage."
+        )),
+    }
+}
+
+fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let Some(target) = args.first() else {
+        return Err("missing target: usage `qw-btc-cli classify <address|script:<hex>> [--spent|--unspent] [--json]`".into());
+    };
+
+    let mut spent_before = None;
+    let mut as_json = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--spent" => spent_before = Some(true),
+            "--unspent" => spent_before = Some(false),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{other}' for classify")),
+        }
+    }
+
+    let entry = classify_single_target(target, spent_before)?;
+    if as_json {
+        let s = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
+        writeln!(out, "{s}").map_err(|e| e.to_string())?;
+    } else {
+        writeln!(out, "Target:        {}", entry.target).map_err(|e| e.to_string())?;
+        writeln!(out, "Detected type: {}", entry.detected_type).map_err(|e| e.to_string())?;
+        writeln!(out, "BIP-362 class: {}", entry.bip362.class).map_err(|e| e.to_string())?;
+        writeln!(out, "Spec version:  {}", entry.bip362.spec_version).map_err(|e| e.to_string())?;
+        writeln!(out, "Action today:  {}", entry.bip362.action_today).map_err(|e| e.to_string())?;
+        writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
+        for ev in &entry.bip362.evidence {
+            writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_audit_file<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let Some(path) = args.first() else {
+        return Err("missing file path: usage `qw-btc-cli audit-file <path> [--fee-rates eco,std,pri] [--json] [--out file]`".into());
+    };
+
+    let mut fee_rates = [5u64, 20, 50];
+    let mut as_json = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--fee-rates" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --fee-rates".to_string())?;
+                fee_rates = parse_fee_rates_arg(raw)?;
+                i += 2;
+            }
+            "--out" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --out".to_string())?;
+                out_path = Some(p.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag '{other}' for audit-file")),
+        }
+    }
+
+    let content = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    let rows = parse_inventory(&content);
+    if rows.is_empty() {
+        return Err(format!("no addresses or scripts found in '{path}'"));
+    }
+
+    let report = run_offline_audit(&rows, fee_rates)?;
+    let rendered = if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    } else {
+        render_audit_markdown(&report)
+    };
+
+    if let Some(dest) = out_path {
+        fs::write(&dest, &rendered).map_err(|e| format!("failed to write '{dest}': {e}"))?;
+        writeln!(
+            out,
+            "Wrote BIP-362 audit report ({} entries) to {dest}",
+            report.total_entries
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn parse_fee_rates_arg(raw: &str) -> Result<[u64; 3], String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        return Err("--fee-rates expects 3 comma-separated integers, e.g. 5,20,50".into());
+    }
+    let a = parts[0]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid economy fee rate: {}", parts[0]))?;
+    let b = parts[1]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid standard fee rate: {}", parts[1]))?;
+    let c = parts[2]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid priority fee rate: {}", parts[2]))?;
+    Ok([a, b, c])
+}
+
+fn cmd_p2mr<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("missing p2mr subcommand: expected `check-addr` or `build-tree`".into());
+    };
+    match sub {
+        "check-addr" => {
+            let addr_str = args
+                .get(1)
+                .ok_or_else(|| "missing P2MR address for `p2mr check-addr`".to_string())?;
+            let decoded = decode_p2mr_address(addr_str).map_err(|e| e.to_string())?;
+            let spk = build_p2mr_script_pubkey(&decoded.merkle_root);
+            writeln!(out, "Status:       VALID BIP-360 P2MR (SegWit v2)")
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "HRP:          {}", decoded.hrp).map_err(|e| e.to_string())?;
+            writeln!(out, "Merkle root:  {}", hex::encode(decoded.merkle_root))
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "scriptPubKey: {}", hex::encode(spk)).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "build-tree" => {
+            let pk_hex = args.get(1).ok_or_else(|| {
+                "missing compressed 33-byte pubkey hex for `p2mr build-tree`".to_string()
+            })?;
+            let mut hrp = "bc";
+            if args.get(2).map(String::as_str) == Some("--network") {
+                hrp = match args.get(3).map(String::as_str) {
+                    Some("mainnet") => "bc",
+                    Some("testnet") => "tb",
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown network '{other}' (use mainnet or testnet)"
+                        ));
+                    }
+                    None => return Err("missing value for --network".into()),
+                };
+            }
+            let bytes = hex::decode(pk_hex.trim().strip_prefix("0x").unwrap_or(pk_hex.trim()))
+                .map_err(|e| format!("invalid pubkey hex: {e}"))?;
+            let pk = PublicKey {
+                algorithm: Algorithm::EcdsaSecp256k1,
+                bytes,
+            };
+            let (root, proof) = default_p2mr_tree(&pk).map_err(|e| e.to_string())?;
+            let addr =
+                generate_p2mr_address_from_merkle_root(root, hrp).map_err(|e| e.to_string())?;
+            let verified = verify_merkle_proof(&proof, &root);
+            writeln!(
+                out,
+                "Spec:           BIP-360 Draft v0.12.1 (depth-1 tree; depth=0 forbidden)"
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(out, "Address:        {}", addr.address).map_err(|e| e.to_string())?;
+            writeln!(out, "Merkle root:    {}", hex::encode(root)).map_err(|e| e.to_string())?;
+            writeln!(out, "Leaf hash:      {}", hex::encode(proof.leaf_hash))
+                .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Proof depth:    {} (sibling: {})",
+                proof.path.len(),
+                hex::encode(proof.path[0])
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(out, "Proof verified: {verified}").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown p2mr subcommand '{other}' (expected `check-addr` or `build-tree`)"
+        )),
+    }
+}
+
+fn cmd_benchmark<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let mut iterations_fast = 10usize;
+    let mut iterations_slow = 2usize;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--markdown" => {
+                as_json = false;
+                i += 1;
+            }
+            "--iterations" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --iterations".to_string())?;
+                iterations_fast = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iterations value: {v}"))?;
+                i += 2;
+            }
+            "--slow-iterations" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --slow-iterations".to_string())?;
+                iterations_slow = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --slow-iterations value: {v}"))?;
+                i += 2;
+            }
+            other => return Err(format!("unknown flag '{other}' for benchmark")),
+        }
+    }
+
+    let report = run_benchmarks(iterations_fast, iterations_slow)?;
+    let rendered = if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    } else {
+        render_benchmark_markdown(&report)
+    };
+    writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_str(args: &[&str]) -> Result<String, String> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut buf = Vec::new();
+        run(&owned, &mut buf)?;
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn classify_p2tr_reports_exposed_at_rest() {
+        let out = run_str(&[
+            "classify",
+            "bc1p92aslsnseq786wxfk3ekra90ds9ku47qttupfjsqmmj4z82xdq4q3rr58u",
+        ])
+        .unwrap();
+        assert!(out.contains("EXPOSED_AT_REST"), "{out}");
+    }
+
+    #[test]
+    fn classify_unspent_vs_spent_p2wpkh_raw_script() {
+        let script = format!("script:0014{}", "33".repeat(20));
+        let unspent = run_str(&["classify", &script, "--unspent", "--json"]).unwrap();
+        assert!(unspent.contains("\"EXPOSED_ON_SPEND\""), "{unspent}");
+
+        let spent = run_str(&["classify", &script, "--spent", "--json"]).unwrap();
+        assert!(spent.contains("\"EXPOSED_AT_REST\""), "{spent}");
+
+        let unknown = run_str(&["classify", &script, "--json"]).unwrap();
+        assert!(unknown.contains("\"UNDETERMINED\""), "{unknown}");
+    }
+
+    #[test]
+    fn p2mr_build_tree_and_check_addr_roundtrip() {
+        let pk_hex = format!("02{}", "42".repeat(32));
+        let built = run_str(&["p2mr", "build-tree", &pk_hex, "--network", "testnet"]).unwrap();
+        assert!(built.contains("Proof depth:    1"), "{built}");
+        assert!(built.contains("Proof verified: true"), "{built}");
+
+        let addr_line = built
+            .lines()
+            .find(|l| l.starts_with("Address:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let checked = run_str(&["p2mr", "check-addr", addr_line]).unwrap();
+        assert!(checked.contains("VALID BIP-360 P2MR"), "{checked}");
+    }
+
+    #[test]
+    fn audit_inventory_parser_and_markdown_output() {
+        let csv = "\
+# Sample inventory
+address,status
+1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa,spent
+bc1p92aslsnseq786wxfk3ekra90ds9ku47qttupfjsqmmj4z82xdq4q3rr58u
+bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4,unspent
+bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4
+";
+        let rows = parse_inventory(csv);
+        assert_eq!(rows.len(), 4);
+        let report = run_offline_audit(&rows, [10, 50, 100]).unwrap();
+        assert_eq!(report.sweep_estimate.exposed_at_rest_count, 2);
+        assert_eq!(report.sweep_estimate.undetermined_count, 1);
+        let md = render_audit_markdown(&report);
+        assert!(md.contains("EXPOSED_AT_REST"), "{md}");
+        assert!(md.contains("UNDETERMINED"), "{md}");
+    }
+
+    #[test]
+    fn benchmark_smoke_runs_fast_schemes() {
+        let out = run_str(&[
+            "benchmark",
+            "--iterations",
+            "1",
+            "--slow-iterations",
+            "0",
+            "--markdown",
+        ])
+        .unwrap();
+        assert!(out.contains("BIP-340 Schnorr"), "{out}");
+        assert!(out.contains("ML-DSA-65"), "{out}");
+        assert!(out.contains("FN-DSA-512"), "{out}");
+        assert!(out.contains("Hybrid ECDSA + ML-DSA-65"), "{out}");
+    }
+}
