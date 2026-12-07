@@ -1,5 +1,9 @@
 # QNexora Bitcoin Post-Quantum Toolkit (`bitcoin-pqc-toolkit`)
 
+[![CI](https://github.com/qnexora/bitcoin-pqc-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/qnexora/bitcoin-pqc-toolkit/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Unsafe Code: Denied](https://img.shields.io/badge/unsafe__code-deny-brightgreen.svg)](Cargo.toml)
+
 Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bitcoin post-quantum readiness**: BIP-362 output public-key exposure classification, BIP-360 Draft v0.12.1 P2MR script-tree validation, NIST FIPS 204/205/206 cryptographic kernel, and reproducible offline Bitcoin block-space benchmarks.
 
 > **Engineering Honesty Notice:** Bitcoin mainnet does **not** currently activate BIP-360 (P2MR) or post-quantum signature opcodes. This toolkit clearly separates `done_verified` capabilities (offline BIP-362 classification, BIP-340 Schnorr vectors, NIST PQC benchmarks, BIP-360 Draft v0.12.1 depth-1 P2MR construction) from draft-specification assumptions. No private keys ever leave your machine.
