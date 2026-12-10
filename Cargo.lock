@@ -1406,6 +1406,7 @@ dependencies = [
 name = "qw-risk-engine"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "proptest",
  "qw-common",
  "reqwest",
