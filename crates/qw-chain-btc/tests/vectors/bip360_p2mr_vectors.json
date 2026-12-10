@@ -1,0 +1,48 @@
+{
+  "spec": "BIP-360 Draft v0.12.1 — Pay-to-Merkle-Root (P2MR) Depth-1 & Adversarial Negative Vectors",
+  "valid_keys": [
+    {
+      "id": "secp256k1_generator_g_mainnet",
+      "description": "Compressed secp256k1 generator point G on mainnet (bc1z...)",
+      "compressed_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "hrp": "bc",
+      "expected_prefix": "bc1z"
+    },
+    {
+      "id": "secp256k1_2g_testnet",
+      "description": "Compressed secp256k1 2*G on testnet (tb1z...)",
+      "compressed_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "hrp": "tb",
+      "expected_prefix": "tb1z"
+    },
+    {
+      "id": "secp256k1_odd_y_regtest",
+      "description": "Odd-y compressed secp256k1 key on regtest (bcrt1z...)",
+      "compressed_pubkey_hex": "03f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+      "hrp": "bcrt",
+      "expected_prefix": "bcrt1z"
+    }
+  ],
+  "invalid_addresses": [
+    {
+      "id": "segwit_v1_taproot_not_p2mr",
+      "address": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+      "reason": "witness version 1 (P2TR) must be rejected by P2MR decoder"
+    },
+    {
+      "id": "segwit_v0_p2wpkh_not_p2mr",
+      "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+      "reason": "witness version 0 (P2WPKH) must be rejected by P2MR decoder"
+    },
+    {
+      "id": "legacy_p2pkh_not_p2mr",
+      "address": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+      "reason": "legacy Base58Check address must be rejected"
+    },
+    {
+      "id": "corrupted_bech32m_checksum",
+      "address": "bc1zzmv50jjgxxhww6ve4g5zpewrkjqhr06fyujpm20tuezdlxmfphcqfc80vx",
+      "reason": "corrupted Bech32m checksum must be rejected"
+    }
+  ]
+}
