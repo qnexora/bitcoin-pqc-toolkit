@@ -216,11 +216,15 @@ pub fn classify_script_pubkey(
         };
     }
 
-    // 2. P2PK (compressed: 0x21 <33B> 0xAC, or uncompressed: 0x41 <65B> 0xAC)
-    let is_p2pk_compressed =
-        script_pubkey.len() == 35 && script_pubkey[0] == 0x21 && script_pubkey[34] == 0xAC;
-    let is_p2pk_uncompressed =
-        script_pubkey.len() == 67 && script_pubkey[0] == 0x41 && script_pubkey[66] == 0xAC;
+    // 2. P2PK (compressed: 0x21 <33B SEC1> 0xAC, or uncompressed: 0x41 <65B SEC1> 0xAC)
+    let is_p2pk_compressed = script_pubkey.len() == 35
+        && script_pubkey[0] == 0x21
+        && matches!(script_pubkey[1], 0x02 | 0x03)
+        && script_pubkey[34] == 0xAC;
+    let is_p2pk_uncompressed = script_pubkey.len() == 67
+        && script_pubkey[0] == 0x41
+        && matches!(script_pubkey[1], 0x04 | 0x06 | 0x07)
+        && script_pubkey[66] == 0xAC;
     if is_p2pk_compressed || is_p2pk_uncompressed {
         return Bip362Classification {
             class: Bip362ExposureClass::ExposedAtRest,
@@ -341,16 +345,52 @@ fn detect_hash_commitment_script(s: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Check whether `s` is a bare `OP_CHECKMULTISIG` script (`OP_1..OP_16 ... OP_1..OP_16 OP_CHECKMULTISIG`).
+/// Check whether `s` is a structurally valid bare `OP_CHECKMULTISIG` script:
+/// `OP_m <pk_1> ... <pk_n> OP_n OP_CHECKMULTISIG` with `1 <= m <= n <= 16`,
+/// where every pushed key is a valid 33-byte compressed (`0x02`/`0x03`) or
+/// 65-byte uncompressed/hybrid (`0x04`/`0x06`/`0x07`) SEC1 public key.
 fn is_bare_multisig(s: &[u8]) -> bool {
-    if s.len() < 37 {
+    if s.len() < 37 || s[s.len() - 1] != 0xAE {
         return false;
     }
-    let first = s[0];
-    let second_last = s[s.len() - 2];
-    let last = s[s.len() - 1];
-    // OP_1..OP_16 are 0x51..=0x60; OP_CHECKMULTISIG is 0xAE
-    (0x51..=0x60).contains(&first) && (0x51..=0x60).contains(&second_last) && last == 0xAE
+    let m_op = s[0];
+    let n_op = s[s.len() - 2];
+    // OP_1..OP_16 are 0x51..=0x60
+    if !(0x51..=0x60).contains(&m_op) || !(0x51..=0x60).contains(&n_op) {
+        return false;
+    }
+    let m = usize::from(m_op - 0x50);
+    let n = usize::from(n_op - 0x50);
+    if m == 0 || m > n {
+        return false;
+    }
+
+    let mut pos = 1usize;
+    let end = s.len() - 2;
+    let mut key_count = 0usize;
+    while pos < end {
+        let push_len = s[pos];
+        pos += 1;
+        match push_len {
+            0x21 => {
+                if pos + 33 > end || !matches!(s[pos], 0x02 | 0x03) {
+                    return false;
+                }
+                pos += 33;
+                key_count += 1;
+            }
+            0x41 => {
+                if pos + 65 > end || !matches!(s[pos], 0x04 | 0x06 | 0x07) {
+                    return false;
+                }
+                pos += 65;
+                key_count += 1;
+            }
+            _ => return false,
+        }
+    }
+
+    key_count == n
 }
 
 #[cfg(test)]
