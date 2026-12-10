@@ -1,0 +1,173 @@
+{
+  "spec": "BIP-362 Draft (PR #2294) — Output Public Key Exposure Classification",
+  "vectors": [
+    {
+      "id": "op_return_empty",
+      "description": "Empty provably unspendable OP_RETURN output",
+      "script_pubkey_hex": "6a",
+      "spent_before": null,
+      "expected_class": "NOT_EXPOSED"
+    },
+    {
+      "id": "op_return_data",
+      "description": "Data-carrying OP_RETURN output",
+      "script_pubkey_hex": "6a04deadbeef",
+      "spent_before": false,
+      "expected_class": "NOT_EXPOSED"
+    },
+    {
+      "id": "p2pk_compressed_02",
+      "description": "Compressed P2PK output (0x02 prefix) exposes secp256k1 key at rest",
+      "script_pubkey_hex": "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pk_compressed_03",
+      "description": "Compressed P2PK output (0x03 prefix) with unknown spend history is still EXPOSED_AT_REST",
+      "script_pubkey_hex": "2103c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac",
+      "spent_before": null,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pk_uncompressed_04",
+      "description": "Uncompressed 65-byte P2PK output exposes secp256k1 key at rest",
+      "script_pubkey_hex": "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pk_malformed_prefix_fail_closed",
+      "description": "Adversarial P2PK-sized script with invalid 0x00 SEC1 prefix fails closed to UNDETERMINED",
+      "script_pubkey_hex": "210079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "bare_multisig_1_of_1",
+      "description": "Valid bare 1-of-1 OP_CHECKMULTISIG exposes public key at rest",
+      "script_pubkey_hex": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "bare_multisig_2_of_2",
+      "description": "Valid bare 2-of-2 OP_CHECKMULTISIG exposes both public keys at rest",
+      "script_pubkey_hex": "52210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982103c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae",
+      "spent_before": null,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "bare_multisig_m_gt_n_malformed",
+      "description": "Adversarial bare multisig with m=3 > n=1 fails closed to UNDETERMINED",
+      "script_pubkey_hex": "53210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "bare_multisig_garbage_body_malformed",
+      "description": "Adversarial script starting with OP_1 and ending with OP_1 OP_CHECKMULTISIG but non-key interior fails closed",
+      "script_pubkey_hex": "510000000000000000000000000000000000000000000000000000000000000000000051ae",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2tr_unspent",
+      "description": "Taproot (SegWit v1) exposes tweaked x-only pubkey at rest even when unspent",
+      "script_pubkey_hex": "5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2tr_unknown_spend_history",
+      "description": "Taproot (SegWit v1) with missing spend history is still EXPOSED_AT_REST",
+      "script_pubkey_hex": "5120bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "spent_before": null,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2mr_bip360_segwit_v2",
+      "description": "BIP-360 P2MR (SegWit v2) hides key at rest; EXPOSED_ON_SPEND until PQ opcodes activate",
+      "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "spent_before": false,
+      "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2pkh_unspent",
+      "description": "Unspent P2PKH hash commitment hides pubkey until first spend",
+      "script_pubkey_hex": "76a914111111111111111111111111111111111111111188ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2pkh_reused",
+      "description": "Previously spent P2PKH address exposes pubkey permanently",
+      "script_pubkey_hex": "76a914111111111111111111111111111111111111111188ac",
+      "spent_before": true,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pkh_unknown_history_fail_closed",
+      "description": "P2PKH with unknown spend history fails closed to UNDETERMINED",
+      "script_pubkey_hex": "76a914111111111111111111111111111111111111111188ac",
+      "spent_before": null,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2wpkh_unspent",
+      "description": "Unspent P2WPKH (SegWit v0 20B) is EXPOSED_ON_SPEND",
+      "script_pubkey_hex": "00142222222222222222222222222222222222222222",
+      "spent_before": false,
+      "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2wpkh_reused",
+      "description": "Previously spent P2WPKH is EXPOSED_AT_REST",
+      "script_pubkey_hex": "00142222222222222222222222222222222222222222",
+      "spent_before": true,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2wpkh_unknown_history_fail_closed",
+      "description": "P2WPKH with missing spend history fails closed to UNDETERMINED",
+      "script_pubkey_hex": "00142222222222222222222222222222222222222222",
+      "spent_before": null,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2sh_unspent",
+      "description": "Unspent P2SH hash commitment is EXPOSED_ON_SPEND",
+      "script_pubkey_hex": "a914333333333333333333333333333333333333333387",
+      "spent_before": false,
+      "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2wsh_unspent",
+      "description": "Unspent P2WSH (SegWit v0 32B) is EXPOSED_ON_SPEND",
+      "script_pubkey_hex": "00204444444444444444444444444444444444444444444444444444444444444444",
+      "spent_before": false,
+      "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "future_segwit_v3_unknown",
+      "description": "Unassigned future SegWit v3 output fails closed to UNDETERMINED",
+      "script_pubkey_hex": "53205555555555555555555555555555555555555555555555555555555555555555",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "empty_script_fail_closed",
+      "description": "Empty scriptPubKey fails closed to UNDETERMINED",
+      "script_pubkey_hex": "",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "truncated_p2tr_fail_closed",
+      "description": "Truncated 33-byte SegWit v1 script fails closed to UNDETERMINED",
+      "script_pubkey_hex": "5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    }
+  ]
+}

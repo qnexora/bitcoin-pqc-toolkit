@@ -386,6 +386,72 @@ pub fn build_two_leaf_tree(
     (root, proof_a, proof_b)
 }
 
+/// Maximum Merkle tree depth permitted by BIP-341 / BIP-360 script trees.
+pub const MAX_MERKLE_TREE_DEPTH: usize = 128;
+
+/// Verify a wire-encoded BIP-360 Draft v0.12.1 P2MR control block against a
+/// leaf script and expected 32-byte Merkle root.
+///
+/// Enforces:
+/// 1. Control block has at least 33 bytes (1-byte header + at least one 32-byte
+///    sibling hash), rejecting depth-0 empty Merkle paths (anyone-can-spend).
+/// 2. `(control_block.len() - 1) % 32 == 0` and tree depth `<= 128`.
+/// 3. Lowest header bit is `1` (P2MR control-block flag) and leaf version is
+///    extracted via `control_block[0] & 0xFE`.
+/// 4. Recomputing `TapLeaf(leaf_version, leaf_script)` folded with each 32-byte
+///    sibling via `TapBranch` matches `expected_merkle_root`.
+///
+/// # Errors
+/// Returns `ChainError::Address` describing the violated control-block invariant.
+pub fn verify_p2mr_control_block(
+    control_block: &[u8],
+    leaf_script: &[u8],
+    expected_merkle_root: &[u8; 32],
+) -> Result<(), ChainError> {
+    if control_block.is_empty() {
+        return Err(ChainError::Address("empty P2MR control block".into()));
+    }
+    if control_block.len() == 1 {
+        return Err(ChainError::Address(
+            "BIP-360 Draft v0.12.1 rejects depth-0 (1-byte, empty Merkle path) P2MR control blocks"
+                .into(),
+        ));
+    }
+    let path_bytes = control_block.len() - 1;
+    if path_bytes % 32 != 0 {
+        return Err(ChainError::Address(format!(
+            "malformed P2MR control block length {}: expected 1 + 32*k bytes",
+            control_block.len()
+        )));
+    }
+    let depth = path_bytes / 32;
+    if depth > MAX_MERKLE_TREE_DEPTH {
+        return Err(ChainError::Address(format!(
+            "P2MR Merkle proof depth {depth} exceeds maximum {MAX_MERKLE_TREE_DEPTH}"
+        )));
+    }
+    let header = control_block[0];
+    if header & 0x01 != 0x01 {
+        return Err(ChainError::Address(format!(
+            "invalid P2MR control block flag bit in header {header:#04x} (expected low bit = 1)"
+        )));
+    }
+    let leaf_version = header & 0xFE;
+    let mut current = tapleaf_hash(leaf_version, leaf_script);
+    for chunk in control_block[1..].chunks_exact(32) {
+        let sibling: [u8; 32] = chunk
+            .try_into()
+            .map_err(|_| ChainError::Address("invalid 32-byte Merkle sibling slice".into()))?;
+        current = tapbranch_hash(&current, &sibling);
+    }
+    if current != *expected_merkle_root {
+        return Err(ChainError::Address(
+            "P2MR control block Merkle root mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verify a Merkle proof against a root.
 #[must_use]
 pub fn verify_merkle_proof(proof: &MerkleProof, root: &[u8; 32]) -> bool {

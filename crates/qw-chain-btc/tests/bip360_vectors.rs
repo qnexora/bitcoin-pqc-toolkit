@@ -1,0 +1,156 @@
+use qw_chain_btc::address::{
+    MAX_MERKLE_TREE_DEPTH, MerkleProof, build_checksig_leaf_script, build_p2mr_script_pubkey,
+    build_p2mr_witness, decode_p2mr_address, default_p2mr_tree, generate_p2mr_address,
+    p2mr_xonly_key, verify_merkle_proof, verify_p2mr_control_block,
+};
+use qw_common::algorithm::Algorithm;
+use qw_common::types::PublicKey;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct Bip360VectorFile {
+    spec: String,
+    valid_keys: Vec<ValidKeyVector>,
+    invalid_addresses: Vec<InvalidAddressVector>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidKeyVector {
+    id: String,
+    description: String,
+    compressed_pubkey_hex: String,
+    hrp: String,
+    expected_prefix: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InvalidAddressVector {
+    id: String,
+    address: String,
+    reason: String,
+}
+
+fn load_vectors() -> Bip360VectorFile {
+    let raw = include_str!("vectors/bip360_p2mr_vectors.json");
+    serde_json::from_str(raw).expect("valid bip360_p2mr_vectors.json fixture")
+}
+
+#[test]
+fn bip360_valid_depth1_vectors_roundtrip_and_verify_control_block() {
+    let file = load_vectors();
+    assert_ne!(file.spec, "");
+
+    for v in &file.valid_keys {
+        let pk = PublicKey {
+            algorithm: Algorithm::EcdsaSecp256k1,
+            bytes: hex::decode(&v.compressed_pubkey_hex)
+                .unwrap_or_else(|e| panic!("vector '{}': invalid hex: {e}", v.id)),
+        };
+
+        let (root, proof) = default_p2mr_tree(&pk)
+            .unwrap_or_else(|e| panic!("vector '{}' ({}): {e}", v.id, v.description));
+        assert_eq!(
+            proof.path.len(),
+            1,
+            "vector '{}' must use depth-1 default tree per BIP-360 Draft v0.12.1",
+            v.id
+        );
+        assert!(verify_merkle_proof(&proof, &root));
+
+        let addr = generate_p2mr_address(&pk, &v.hrp).unwrap();
+        assert!(
+            addr.address.starts_with(&v.expected_prefix),
+            "vector '{}': expected prefix '{}', got '{}'",
+            v.id,
+            v.expected_prefix,
+            addr.address
+        );
+        assert_eq!(addr.merkle_root, root);
+
+        let decoded = decode_p2mr_address(&addr.address).unwrap();
+        assert_eq!(decoded.merkle_root, root);
+        assert_eq!(decoded.hrp, v.hrp);
+
+        let spk = build_p2mr_script_pubkey(&root);
+        assert_eq!(spk.len(), 34);
+        assert_eq!(spk[0], 0x52); // OP_2 (SegWit v2)
+        assert_eq!(spk[1], 0x20); // PUSH32
+
+        let dummy_sig = [0x11u8; 64];
+        let witness = build_p2mr_witness(&dummy_sig, &pk, &proof).unwrap();
+        assert_eq!(witness.control_block.len(), 33);
+        assert_eq!(witness.control_block[0] & 0x01, 0x01);
+
+        let xonly = p2mr_xonly_key(&pk).unwrap();
+        let leaf_script = build_checksig_leaf_script(&xonly);
+        assert_eq!(witness.script, leaf_script);
+        verify_p2mr_control_block(&witness.control_block, &witness.script, &root)
+            .unwrap_or_else(|e| panic!("vector '{}' failed control block verify: {e}", v.id));
+    }
+}
+
+#[test]
+fn bip360_invalid_addresses_are_rejected() {
+    let file = load_vectors();
+    for v in &file.invalid_addresses {
+        assert!(
+            decode_p2mr_address(&v.address).is_err(),
+            "invalid address vector '{}' should fail ({})",
+            v.id,
+            v.reason
+        );
+    }
+}
+
+#[test]
+fn bip360_adversarial_control_block_negative_vectors_are_rejected() {
+    let pk = PublicKey {
+        algorithm: Algorithm::EcdsaSecp256k1,
+        bytes: hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap(),
+    };
+    let (root, proof) = default_p2mr_tree(&pk).unwrap();
+    let witness = build_p2mr_witness(&[0x22u8; 64], &pk, &proof).unwrap();
+
+    // 1. Depth-0 empty Merkle path rejected by build_p2mr_witness
+    let depth0_proof = MerkleProof {
+        leaf_hash: proof.leaf_hash,
+        path: vec![],
+    };
+    assert!(build_p2mr_witness(&[0x22u8; 64], &pk, &depth0_proof).is_err());
+
+    // 2. Empty and 1-byte (depth-0) control blocks rejected by verifier
+    assert!(verify_p2mr_control_block(&[], &witness.script, &root).is_err());
+    assert!(verify_p2mr_control_block(&[0xC1], &witness.script, &root).is_err());
+
+    // 3. Malformed lengths (32 bytes, 34 bytes) rejected
+    assert!(
+        verify_p2mr_control_block(&witness.control_block[..32], &witness.script, &root).is_err()
+    );
+    let mut extra_byte = witness.control_block.clone();
+    extra_byte.push(0x00);
+    assert!(verify_p2mr_control_block(&extra_byte, &witness.script, &root).is_err());
+
+    // 4. Missing P2MR flag bit (0xC0 instead of 0xC1) rejected
+    let mut bad_flag = witness.control_block.clone();
+    bad_flag[0] &= 0xFE;
+    assert!(verify_p2mr_control_block(&bad_flag, &witness.script, &root).is_err());
+
+    // 5. Tampered sibling hash / Merkle root mismatch rejected
+    let mut bad_sibling = witness.control_block.clone();
+    bad_sibling[1] ^= 0xFF;
+    assert!(verify_p2mr_control_block(&bad_sibling, &witness.script, &root).is_err());
+
+    // 6. Tampered leaf script rejected
+    let mut bad_script = witness.script.clone();
+    bad_script[1] ^= 0x01;
+    assert!(verify_p2mr_control_block(&witness.control_block, &bad_script, &root).is_err());
+
+    // 7. Excessive tree depth (> 128) rejected
+    let mut too_deep = vec![0xC1];
+    too_deep.extend(std::iter::repeat_n(
+        0xAAu8,
+        (MAX_MERKLE_TREE_DEPTH + 1) * 32,
+    ));
+    assert!(verify_p2mr_control_block(&too_deep, &witness.script, &root).is_err());
+}
