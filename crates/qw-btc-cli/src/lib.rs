@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod bench;
+pub mod utxo;
 
 use std::fs;
 use std::io::Write;
@@ -22,13 +23,17 @@ use crate::audit::{
     classify_single_target, parse_inventory, render_audit_markdown, run_offline_audit,
 };
 use crate::bench::{render_benchmark_markdown, run_benchmarks};
+use crate::utxo::{
+    audit_listunspent, looks_like_listunspent_json, parse_listunspent_json,
+    render_utxo_audit_markdown,
+};
 
 const USAGE: &str = "\
 qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362), BIP-360 v0.12.1 & PQC Benchmark Toolkit
 
 USAGE:
   qw-btc-cli classify <address | script:<hex>> [--spent | --unspent] [--json]
-  qw-btc-cli audit-file <path> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
+  qw-btc-cli audit-file <csv|txt|listunspent.json> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
   qw-btc-cli p2mr check-addr <bc1z... | tb1z...>
   qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network mainnet|testnet]
   qw-btc-cli benchmark [--iterations <N>] [--slow-iterations <M>] [--json | --markdown]
@@ -129,24 +134,34 @@ fn cmd_audit_file<W: Write>(args: &[String], out: &mut W) -> Result<(), String> 
     }
 
     let content = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-    let rows = parse_inventory(&content);
-    if rows.is_empty() {
-        return Err(format!("no addresses or scripts found in '{path}'"));
-    }
-
-    let report = run_offline_audit(&rows, fee_rates)?;
-    let rendered = if as_json {
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    let (entry_count, rendered) = if looks_like_listunspent_json(&content) {
+        let entries = parse_listunspent_json(&content)?;
+        let report = audit_listunspent(&entries, fee_rates)?;
+        let out_str = if as_json {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        } else {
+            render_utxo_audit_markdown(&report)
+        };
+        (report.total_utxos, out_str)
     } else {
-        render_audit_markdown(&report)
+        let rows = parse_inventory(&content);
+        if rows.is_empty() {
+            return Err(format!("no addresses or scripts found in '{path}'"));
+        }
+        let report = run_offline_audit(&rows, fee_rates)?;
+        let out_str = if as_json {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        } else {
+            render_audit_markdown(&report)
+        };
+        (report.total_entries, out_str)
     };
 
     if let Some(dest) = out_path {
         fs::write(&dest, &rendered).map_err(|e| format!("failed to write '{dest}': {e}"))?;
         writeln!(
             out,
-            "Wrote BIP-362 audit report ({} entries) to {dest}",
-            report.total_entries
+            "Wrote BIP-362 audit report ({entry_count} entries) to {dest}"
         )
         .map_err(|e| e.to_string())?;
     } else {
