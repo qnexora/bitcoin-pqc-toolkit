@@ -1,11 +1,12 @@
-//! Offline Bitcoin Core `listunspent` JSON UTXO-set auditor under BIP-362.
+//! Offline Bitcoin Core `listunspent` JSON UTXO-set auditor under BIP-362 v0.8.1.
 //!
 //! Parses standard Bitcoin Core `bitcoin-cli listunspent` JSON arrays locally
-//! (zero network calls, zero private keys), classifies each UTXO's raw
-//! `scriptPubKey` under fail-closed BIP-362 rules, computes exact satoshi
-//! exposure totals, and detects same-script cross-output linkage clusters.
+//! (zero network calls, zero private keys), validates unique outpoints and exact
+//! fixed-point satoshi amounts, aggregates positive per-script reuse evidence
+//! before computing totals, classifies each UTXO under fail-closed BIP-362
+//! v0.8.1 rules, and detects same-script cross-output linkage clusters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use crate::audit::{
     BIP360_SCHNORR_P2MR_VBYTES, SweepCostEstimate, TRANSITIONAL_P2WPKH_SWEEP_VBYTES,
 };
 
-const SATS_PER_BTC: f64 = 100_000_000.0;
+const SATS_PER_BTC_U64: u64 = 100_000_000;
 const MAX_BTC_SUPPLY_SATS: u64 = 2_100_000_000_000_000;
 
 /// Raw entry matching Bitcoin Core's `listunspent` JSON output schema.
@@ -30,7 +31,8 @@ pub struct CoreListUnspentEntry {
     pub address: Option<String>,
     #[serde(rename = "scriptPubKey")]
     pub script_pubkey: String,
-    pub amount: f64,
+    /// BTC amount parsed as exact fixed-point decimal (number or string; max 8 decimal places).
+    pub amount: serde_json::Value,
     #[serde(default)]
     pub confirmations: Option<u64>,
     #[serde(default)]
@@ -99,18 +101,74 @@ pub fn parse_listunspent_json(input: &str) -> Result<Vec<CoreListUnspentEntry>, 
     Ok(entries)
 }
 
-fn btc_amount_to_sats(amount: f64, outpoint: &str) -> Result<u64, String> {
-    if !amount.is_finite() || amount < 0.0 {
+/// Parse a JSON BTC amount (number or string) using exact fixed-point base-10
+/// arithmetic with at most 8 fractional digits (rejecting sub-satoshi values,
+/// scientific notation, negatives, and values exceeding 21M BTC).
+fn parse_btc_amount_to_sats(val: &serde_json::Value, outpoint: &str) -> Result<u64, String> {
+    let raw = match val {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        other => {
+            return Err(format!(
+                "invalid BTC amount type '{other}' for {outpoint}: expected decimal number or string"
+            ));
+        }
+    };
+    parse_btc_decimal_str(&raw, outpoint)
+}
+
+fn parse_btc_decimal_str(raw: &str, outpoint: &str) -> Result<u64, String> {
+    if raw.is_empty() || raw.starts_with('-') || raw.contains(['e', 'E', '+']) {
         return Err(format!(
-            "invalid negative or non-finite BTC amount {amount} for {outpoint}"
+            "invalid BTC amount '{raw}' for {outpoint}: expected non-negative fixed-point decimal"
         ));
     }
-    let scaled = (amount * SATS_PER_BTC).round();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let sats = scaled as u64;
+
+    let (whole_str, frac_str) = match raw.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                return Err(format!("malformed BTC amount '{raw}' for {outpoint}"));
+            }
+            (w, f)
+        }
+        None => (raw, ""),
+    };
+
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("malformed BTC amount '{raw}' for {outpoint}"));
+    }
+
+    if frac_str.len() > 8 {
+        return Err(format!(
+            "sub-satoshi precision in BTC amount '{raw}' for {outpoint}: at most 8 decimal places allowed"
+        ));
+    }
+
+    let whole: u64 = whole_str
+        .parse()
+        .map_err(|_| format!("BTC amount '{raw}' overflows u64 for {outpoint}"))?;
+
+    let mut frac_sats: u64 = 0;
+    if !frac_str.is_empty() {
+        let mut padded = [b'0'; 8];
+        padded[..frac_str.len()].copy_from_slice(frac_str.as_bytes());
+        let padded_str = std::str::from_utf8(&padded).map_err(|e| e.to_string())?;
+        frac_sats = padded_str
+            .parse()
+            .map_err(|_| format!("invalid fractional BTC amount '{raw}' for {outpoint}"))?;
+    }
+
+    let sats = whole
+        .checked_mul(SATS_PER_BTC_U64)
+        .and_then(|v| v.checked_add(frac_sats))
+        .ok_or_else(|| format!("satoshi overflow for BTC amount '{raw}' ({outpoint})"))?;
+
     if sats > MAX_BTC_SUPPLY_SATS {
         return Err(format!(
-            "amount {amount} BTC exceeds maximum Bitcoin supply for {outpoint}"
+            "amount '{raw}' BTC exceeds maximum Bitcoin supply for {outpoint}"
         ));
     }
     Ok(sats)
@@ -125,28 +183,48 @@ fn validate_txid(txid: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Audit a slice of Bitcoin Core `listunspent` UTXOs offline under BIP-362.
+struct ParsedEntry {
+    outpoint: String,
+    address: Option<String>,
+    spk_clean: String,
+    spk_bytes: Vec<u8>,
+    sats: u64,
+    confirmations: Option<u64>,
+    reused: Option<bool>,
+}
+
+#[derive(Default)]
+struct ScriptEvidence {
+    any_reused_true: bool,
+    any_reused_false: bool,
+}
+
+/// Audit a slice of Bitcoin Core `listunspent` UTXOs offline under BIP-362 v0.8.1.
+///
+/// Enforces unique outpoints, exact fixed-point satoshi parsing, and consistent
+/// per-script positive-evidence aggregation before computing totals.
 ///
 /// # Errors
-/// Returns an error if any entry has an invalid `txid`, `scriptPubKey` hex, or amount.
+/// Returns an error if any entry has a duplicate outpoint, invalid `txid`,
+/// invalid `scriptPubKey` hex, or invalid/overflowing amount.
 pub fn audit_listunspent(
     entries: &[CoreListUnspentEntry],
     fee_rates: [u64; 3],
 ) -> Result<UtxoAuditReport, String> {
-    let mut utxos = Vec::with_capacity(entries.len());
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut sats_by_class: BTreeMap<String, u64> = BTreeMap::new();
-    let mut clusters_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-
-    let mut total_sats = 0u64;
-    let mut exposed_at_rest_count = 0usize;
-    let mut undetermined_count = 0usize;
+    let mut parsed = Vec::with_capacity(entries.len());
+    let mut seen_outpoints: HashSet<String> = HashSet::with_capacity(entries.len());
+    let mut script_evidence: BTreeMap<String, ScriptEvidence> = BTreeMap::new();
 
     for entry in entries {
         validate_txid(&entry.txid)?;
         let outpoint = format!("{}:{}", entry.txid.to_ascii_lowercase(), entry.vout);
-        let sats = btc_amount_to_sats(entry.amount, &outpoint)?;
+        if !seen_outpoints.insert(outpoint.clone()) {
+            return Err(format!(
+                "duplicate outpoint '{outpoint}' in listunspent input; deduplicate before auditing"
+            ));
+        }
 
+        let sats = parse_btc_amount_to_sats(&entry.amount, &outpoint)?;
         let spk_clean = entry
             .script_pubkey
             .trim()
@@ -156,7 +234,69 @@ pub fn audit_listunspent(
         let spk_bytes = hex::decode(&spk_clean)
             .map_err(|e| format!("invalid scriptPubKey hex for {outpoint}: {e}"))?;
 
-        let bip362 = classify_script_pubkey(&spk_bytes, entry.reused);
+        let ev = script_evidence.entry(spk_clean.clone()).or_default();
+        if entry.reused == Some(true) {
+            ev.any_reused_true = true;
+        } else if entry.reused == Some(false) {
+            ev.any_reused_false = true;
+        }
+
+        parsed.push(ParsedEntry {
+            outpoint,
+            address: entry.address.clone(),
+            spk_clean,
+            spk_bytes,
+            sats,
+            confirmations: entry.confirmations,
+            reused: entry.reused,
+        });
+    }
+
+    build_report_from_parsed(parsed, &script_evidence, fee_rates)
+}
+
+fn build_report_from_parsed(
+    parsed: Vec<ParsedEntry>,
+    script_evidence: &BTreeMap<String, ScriptEvidence>,
+    fee_rates: [u64; 3],
+) -> Result<UtxoAuditReport, String> {
+    let mut utxos = Vec::with_capacity(parsed.len());
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sats_by_class: BTreeMap<String, u64> = BTreeMap::new();
+    let mut clusters_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+    let mut total_sats = 0u64;
+    let mut exposed_at_rest_count = 0usize;
+    let mut undetermined_count = 0usize;
+
+    for item in parsed {
+        let ev = script_evidence.get(&item.spk_clean).copied_or_default_ref();
+        // Per BIP-362 v0.8.1:
+        // - Positive `reused: true` on ANY UTXO sharing this script establishes a
+        //   confirmed script spend across every sibling UTXO (keeping totals consistent).
+        // - Wallet-local `reused: false` cannot prove absence of cross-script key
+        //   publication (e.g., key exposed earlier in P2PK) or unindexed history, so
+        //   it fails closed to `None` (UNDETERMINED) for hash-commitment scripts.
+        let effective_spent = if ev.0 { Some(true) } else { None };
+        let mut bip362 = classify_script_pubkey(&item.spk_bytes, effective_spent);
+
+        if ev.0 && ev.1 {
+            bip362.evidence.push(
+                "conflicting wallet `reused` flags across UTXOs sharing this scriptPubKey; \
+                 upgraded all siblings fail-closed using positive reuse evidence"
+                    .into(),
+            );
+        } else if !ev.0
+            && item.reused == Some(false)
+            && bip362.class == Bip362ExposureClass::Undetermined
+        {
+            bip362.evidence.push(
+                "Bitcoin Core `reused: false` is wallet-local and does not rule out cross-script \
+                 key publication or external chain history (fail-closed per BIP-362 v0.8.1)"
+                    .into(),
+            );
+        }
+
         match bip362.class {
             Bip362ExposureClass::ExposedAtRest => exposed_at_rest_count += 1,
             Bip362ExposureClass::Undetermined => undetermined_count += 1,
@@ -165,19 +305,27 @@ pub fn audit_listunspent(
 
         let class_key = bip362.class.as_str().to_string();
         *counts.entry(class_key.clone()).or_insert(0) += 1;
-        *sats_by_class.entry(class_key).or_insert(0) += sats;
-        total_sats = total_sats.saturating_add(sats);
+        let bucket = sats_by_class.entry(class_key).or_insert(0);
+        *bucket = bucket
+            .checked_add(item.sats)
+            .ok_or_else(|| "total balance overflow in class summary".to_string())?;
+        total_sats = total_sats
+            .checked_add(item.sats)
+            .ok_or_else(|| "total balance overflow across audited UTXOs".to_string())?;
 
         let idx = utxos.len();
-        clusters_map.entry(spk_clean.clone()).or_default().push(idx);
+        clusters_map
+            .entry(item.spk_clean.clone())
+            .or_default()
+            .push(idx);
 
         utxos.push(AuditedUtxo {
-            outpoint,
-            address: entry.address.clone(),
-            script_pubkey: spk_clean,
-            amount_sats: sats,
-            confirmations: entry.confirmations,
-            reused_flag: entry.reused,
+            outpoint: item.outpoint,
+            address: item.address,
+            script_pubkey: item.spk_clean,
+            amount_sats: item.sats,
+            confirmations: item.confirmations,
+            reused_flag: item.reused,
             bip362,
         });
     }
@@ -196,6 +344,16 @@ pub fn audit_listunspent(
         sweep_estimate,
         utxos,
     })
+}
+
+trait ScriptEvidenceExt {
+    fn copied_or_default_ref(self) -> (bool, bool);
+}
+
+impl ScriptEvidenceExt for Option<&ScriptEvidence> {
+    fn copied_or_default_ref(self) -> (bool, bool) {
+        self.map_or((false, false), |e| (e.any_reused_true, e.any_reused_false))
+    }
 }
 
 fn build_linkage_clusters(
@@ -224,14 +382,14 @@ fn build_linkage_clusters(
 
         let linkage_note = match worst {
             Bip362ExposureClass::ExposedAtRest => {
-                "Shared scriptPubKey is already EXPOSED_AT_REST; sweep all linked UTXOs together \
-                 to avoid leaving exposed dust behind."
+                "Shared scriptPubKey is already EXPOSED_AT_REST; coordinate migration of all linked \
+                 UTXOs while preserving custody policy and privacy boundaries."
                     .into()
             }
             Bip362ExposureClass::ExposedOnSpend | Bip362ExposureClass::Undetermined => {
                 "Same-script reuse across multiple UTXOs: spending ANY single UTXO reveals the \
-                 shared public key and immediately turns remaining sibling UTXOs into EXPOSED_AT_REST. \
-                 Sweep all UTXOs in this cluster in one transaction when spending."
+                 shared public key/script and turns remaining sibling UTXOs into EXPOSED_AT_REST. \
+                 Plan to spend all UTXOs in this cluster together when moving funds."
                     .into()
             }
             Bip362ExposureClass::NotExposed => "Shared unspendable scriptPubKey.".into(),
@@ -280,8 +438,8 @@ fn build_sweep_estimate(
 
 /// Format satoshis as BTC with 8 decimal places.
 fn format_btc(sats: u64) -> String {
-    let whole = sats / 100_000_000;
-    let frac = sats % 100_000_000;
+    let whole = sats / SATS_PER_BTC_U64;
+    let frac = sats % SATS_PER_BTC_U64;
     format!("{whole}.{frac:08} BTC")
 }
 
@@ -321,7 +479,7 @@ pub fn render_utxo_audit_markdown(report: &UtxoAuditReport) -> String {
     let _ = writeln!(md);
     let _ = writeln!(
         md,
-        "| Outpoint | Address | Balance | BIP-362 Class | Action Today |"
+        "| Outpoint | Address | Balance | BIP-362 Class | Notes / Guidance |"
     );
     let _ = writeln!(md, "|---|---|---:|---|---|");
     for u in &report.utxos {
@@ -338,36 +496,41 @@ pub fn render_utxo_audit_markdown(report: &UtxoAuditReport) -> String {
     let _ = writeln!(md);
     let _ = writeln!(
         md,
-        "> **Honest boundary:** `reused` flags are respected when supplied by Bitcoin Core \
-         (`avoid_reuse` wallets). Hash-commitment UTXOs omitting `reused` fail closed as \
-         `UNDETERMINED` so missing spend history is never misreported as safe."
+        "> **Honest boundary:** Positive `reused: true` flags propagate across all UTXOs sharing \
+         the same `scriptPubKey`. Wallet-local `reused: false` flags cannot rule out cross-script \
+         key exposure or unindexed chain history, so hash-commitment UTXOs fail closed as \
+         `UNDETERMINED` until verified against a complete chain history index. Do not collapse \
+         multisig or timelocked custody policies into single-sig outputs when planning migrations."
     );
     md
 }
 
 fn write_sweep_section(md: &mut String, est: &SweepCostEstimate) {
-    let _ = writeln!(md, "## Sweep Cost Estimate (`EXPOSED_AT_REST` UTXOs)");
+    let _ = writeln!(
+        md,
+        "## Rough Single-Input Sweep Estimate (`EXPOSED_AT_REST` UTXOs)"
+    );
     let _ = writeln!(md);
     let _ = writeln!(
         md,
-        "- Immediate sweep candidates (`EXPOSED_AT_REST`): **{}**",
+        "- Confirmed `EXPOSED_AT_REST` UTXOs: **{}**",
         est.exposed_at_rest_count
     );
     let _ = writeln!(
         md,
-        "- Missing `reused` / spend history (`UNDETERMINED`, fail-closed): **{}**",
+        "- `UNDETERMINED` UTXOs (fail-closed; verify full-chain history): **{}**",
         est.undetermined_count
     );
     let _ = writeln!(md);
     let _ = writeln!(
         md,
-        "| Target Path | Total vBytes | Economy ({} sat/vB) | Standard ({} sat/vB) | Priority ({} sat/vB) |",
+        "| Target Path (rough 1-in-1-out baseline) | Total vBytes | Economy ({} sat/vB) | Standard ({} sat/vB) | Priority ({} sat/vB) |",
         est.fee_rates_sat_vb[0], est.fee_rates_sat_vb[1], est.fee_rates_sat_vb[2]
     );
     let _ = writeln!(md, "|---|---:|---:|---:|---:|");
     let _ = writeln!(
         md,
-        "| Transitional fresh P2WPKH (~{} vB/input, executable TODAY) | {} | {} sats | {} sats | {} sats |",
+        "| Transitional single-sig P2WPKH (~{} vB/tx; multisig/P2WSH costs more) | {} | {} sats | {} sats | {} sats |",
         TRANSITIONAL_P2WPKH_SWEEP_VBYTES,
         est.transitional_p2wpkh_total_vbytes,
         est.transitional_fees_sats[0],
@@ -376,7 +539,7 @@ fn write_sweep_section(md: &mut String, est: &SweepCostEstimate) {
     );
     let _ = writeln!(
         md,
-        "| Future BIP-360 v0.12.1 P2MR Schnorr (~{} vB/input, awaits activation) | {} | {} sats | {} sats | {} sats |",
+        "| Future BIP-360 P2MR Schnorr (~{} vB/tx; NOT active on mainnet) | {} | {} sats | {} sats | {} sats |",
         BIP360_SCHNORR_P2MR_VBYTES,
         est.bip360_schnorr_total_vbytes,
         est.bip360_schnorr_fees_sats[0],
