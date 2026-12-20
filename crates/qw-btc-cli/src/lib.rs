@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod bench;
+pub mod descriptor;
 pub mod utxo;
 
 use std::fs;
@@ -23,17 +24,22 @@ use crate::audit::{
     classify_single_target, parse_inventory, render_audit_markdown, run_offline_audit,
 };
 use crate::bench::{render_benchmark_markdown, run_benchmarks};
+use crate::descriptor::{
+    DescriptorInputRow, audit_descriptors, audit_single_descriptor, looks_like_descriptor,
+    looks_like_descriptor_file, looks_like_listdescriptors_json, parse_descriptor_lines,
+    parse_listdescriptors_json, render_descriptor_audit_markdown,
+};
 use crate::utxo::{
     audit_listunspent, looks_like_listunspent_json, parse_listunspent_json,
     render_utxo_audit_markdown,
 };
 
 const USAGE: &str = "\
-qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362), BIP-360 v0.12.1 & PQC Benchmark Toolkit
+qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362 v0.8.1), BIP-360 v0.12.1 & PQC Benchmark Toolkit
 
 USAGE:
-  qw-btc-cli classify <address | script:<hex>> [--spent | --unspent] [--json]
-  qw-btc-cli audit-file <csv|txt|listunspent.json> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
+  qw-btc-cli classify <address | script:<hex> | descriptor> [--spent | --unspent] [--json]
+  qw-btc-cli audit-file <csv|txt|listunspent.json|listdescriptors.json|descriptors.txt> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
   qw-btc-cli p2mr check-addr <tb1z... | bc1z...>
   qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network testnet|mainnet]
   qw-btc-cli benchmark [--iterations <N>] [--slow-iterations <M>] [--json | --markdown]
@@ -79,6 +85,38 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             "--json" => as_json = true,
             other => return Err(format!("unknown flag '{other}' for classify")),
         }
+    }
+
+    if looks_like_descriptor(target) {
+        let audited = audit_single_descriptor(&DescriptorInputRow {
+            descriptor: target.clone(),
+            active: None,
+            internal: None,
+            spent_before,
+        })?;
+        if as_json {
+            let s = serde_json::to_string_pretty(&audited).map_err(|e| e.to_string())?;
+            writeln!(out, "{s}").map_err(|e| e.to_string())?;
+        } else {
+            writeln!(out, "Target:        {}", audited.descriptor_redacted)
+                .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Detected type: Descriptor({})",
+                audited.descriptor_kind
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(out, "BIP-362 class: {}", audited.bip362.class).map_err(|e| e.to_string())?;
+            writeln!(out, "Spec version:  {}", audited.bip362.spec_version)
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "Action today:  {}", audited.bip362.action_today)
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
+            for ev in &audited.bip362.evidence {
+                writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(());
     }
 
     let entry = classify_single_target(target, spent_before)?;
@@ -143,6 +181,24 @@ fn cmd_audit_file<W: Write>(args: &[String], out: &mut W) -> Result<(), String> 
             render_utxo_audit_markdown(&report)
         };
         (report.total_utxos, out_str)
+    } else if looks_like_listdescriptors_json(&content) {
+        let (wallet_name, rows) = parse_listdescriptors_json(&content)?;
+        let report = audit_descriptors(wallet_name, "bitcoin-core-listdescriptors-json", &rows)?;
+        let out_str = if as_json {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        } else {
+            render_descriptor_audit_markdown(&report)
+        };
+        (report.total_descriptors, out_str)
+    } else if looks_like_descriptor_file(&content) {
+        let rows = parse_descriptor_lines(&content);
+        let report = audit_descriptors(None, "output-descriptors-txt", &rows)?;
+        let out_str = if as_json {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        } else {
+            render_descriptor_audit_markdown(&report)
+        };
+        (report.total_descriptors, out_str)
     } else {
         let rows = parse_inventory(&content);
         if rows.is_empty() {

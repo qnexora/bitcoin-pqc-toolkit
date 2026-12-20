@@ -1,0 +1,41 @@
+{
+  "wallet_name": "sample-watch-only-treasury",
+  "descriptors": [
+    {
+      "desc": "tr([d34db33f/86h/0h/0h]xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/0/*)#xpugmz3v",
+      "timestamp": 1700000000,
+      "active": true,
+      "internal": false
+    },
+    {
+      "desc": "wpkh([d34db33f/84h/0h/0h]xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/0/*)#7t42mlv0",
+      "timestamp": 1700000000,
+      "active": true,
+      "internal": false
+    },
+    {
+      "desc": "sh(wpkh([d34db33f/49h/0h/0h]xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/0/*))#cdrmcwvm",
+      "timestamp": 1700000000,
+      "active": false,
+      "internal": false
+    },
+    {
+      "desc": "wsh(sortedmulti(2,[d34db33f/48h/0h/0h/2h]xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/0/*,[c0ffee00/48h/0h/0h/2h]xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/0/*))#m0m8l7cy",
+      "timestamp": 1700000000,
+      "active": true,
+      "internal": false
+    },
+    {
+      "desc": "pk(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)#gn28ywm7",
+      "timestamp": 1700000000,
+      "active": false,
+      "internal": false
+    },
+    {
+      "desc": "raw(51200000000000000000000000000000000000000000000000000000000000000000)#pycqjjkd",
+      "timestamp": 1700000000,
+      "active": false,
+      "internal": false
+    }
+  ]
+}

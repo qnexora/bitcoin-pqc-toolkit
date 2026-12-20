@@ -31,4 +31,5 @@ jobs:
           cargo run -p qw-btc-cli -- classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           cargo run -p qw-btc-cli -- audit-file examples/sample-btc-inventory.csv
           cargo run -p qw-btc-cli -- audit-file examples/sample-listunspent.json
+          cargo run -p qw-btc-cli -- audit-file examples/sample-listdescriptors.json
           cargo run -p qw-btc-cli -- p2mr build-tree 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
