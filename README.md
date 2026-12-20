@@ -37,9 +37,10 @@ cargo build --release -p qw-btc-cli
 ./target/release/qw-btc-cli classify bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0
 ./target/release/qw-btc-cli classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
-# 2. Batch-audit a CSV/TXT inventory or Bitcoin Core `listunspent` JSON completely offline
+# 2. Batch-audit a CSV/TXT inventory, Bitcoin Core `listunspent` JSON, or `listdescriptors` JSON offline
 ./target/release/qw-btc-cli audit-file examples/sample-btc-inventory.csv
 ./target/release/qw-btc-cli audit-file examples/sample-listunspent.json
+./target/release/qw-btc-cli audit-file examples/sample-listdescriptors.json
 
 # 3. Validate or build an experimental BIP-360 depth-1 P2MR script tree (defaults to testnet `tb1z...`)
 ./target/release/qw-btc-cli p2mr build-tree 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
