@@ -1,30 +1,30 @@
 {
-  "spec": "BIP-362 Draft (PR #2294) — Output Public Key Exposure Classification",
+  "spec": "BIP-362 v0.8.1 — Output Public Key Exposure Classification",
   "vectors": [
     {
       "id": "op_return_empty",
-      "description": "Empty provably unspendable OP_RETURN output",
+      "description": "Empty provably unspendable OP_RETURN maps to UNDETERMINED under BIP-362 v0.8.1 (C45; NOT_EXPOSED is reserved)",
       "script_pubkey_hex": "6a",
       "spent_before": null,
-      "expected_class": "NOT_EXPOSED"
+      "expected_class": "UNDETERMINED"
     },
     {
       "id": "op_return_data",
-      "description": "Data-carrying OP_RETURN output",
+      "description": "Data-carrying OP_RETURN maps to UNDETERMINED under BIP-362 v0.8.1 (C45)",
       "script_pubkey_hex": "6a04deadbeef",
       "spent_before": false,
-      "expected_class": "NOT_EXPOSED"
+      "expected_class": "UNDETERMINED"
     },
     {
       "id": "p2pk_compressed_02",
-      "description": "Compressed P2PK output (0x02 prefix) exposes secp256k1 key at rest",
+      "description": "Compressed P2PK output (0x02 prefix, valid secp256k1 point) exposes key at rest",
       "script_pubkey_hex": "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
       "spent_before": false,
       "expected_class": "EXPOSED_AT_REST"
     },
     {
       "id": "p2pk_compressed_03",
-      "description": "Compressed P2PK output (0x03 prefix) with unknown spend history is still EXPOSED_AT_REST",
+      "description": "Compressed P2PK output (0x03 prefix, valid secp256k1 point) with unknown spend history is EXPOSED_AT_REST",
       "script_pubkey_hex": "2103c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac",
       "spent_before": null,
       "expected_class": "EXPOSED_AT_REST"
@@ -37,11 +37,53 @@
       "expected_class": "EXPOSED_AT_REST"
     },
     {
+      "id": "p2pk_hybrid_valid_07",
+      "description": "Valid 65-byte hybrid SEC1 P2PK (0x07 prefix with odd y on curve) is EXPOSED_AT_REST",
+      "script_pubkey_hex": "410719c980631d9039e3abe7768ec96e91c97cb85073c579d3c8eebe12ec86f42fbf08be7bd54fa7ebe9dad426b6777bdb6ccaa00a69ff040ca526f67ccdd2bf40d3ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pk_hybrid_invalid_parity_07",
+      "description": "Hybrid P2PK (0x07 odd prefix but even y) holds no valid pubkey and fails closed to UNDETERMINED",
+      "script_pubkey_hex": "4107f63413412743adb1bf4bd9b9dc5f65db763c46faeccc55e43df3924179899cdd96c8fda9494c2e86a67d117dd2a6ec8ff058399de55b27910123f1e5937e77acac",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2pk_hybrid_invalid_parity_06",
+      "description": "Hybrid P2PK (0x06 even prefix but odd y) holds no valid pubkey and fails closed to UNDETERMINED",
+      "script_pubkey_hex": "4106da9be28d6e6266ddc0bc71b09032f3a810ffc917b5876e23a03c118f24f6a84dae4a9a5244fbf47860bc0760102d6bde6257bfcb7155d3dd66b97181119f98c5ac",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2pk_off_curve_compressed_fail_closed",
+      "description": "Compressed P2PK with valid 0x02 prefix but off-curve x coordinate fails closed to UNDETERMINED",
+      "script_pubkey_hex": "21024242424242424242424242424242424242424242424242424242424242424242ac",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
       "id": "p2pk_malformed_prefix_fail_closed",
       "description": "Adversarial P2PK-sized script with invalid 0x00 SEC1 prefix fails closed to UNDETERMINED",
       "script_pubkey_hex": "210079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
       "spent_before": false,
       "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2pk_pushdata1_valid",
+      "description": "P2PK using non-minimal OP_PUSHDATA1 (0x4c 0x21) still exposes valid secp256k1 key (BIP-362 C42)",
+      "script_pubkey_hex": "4c210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "p2pk_pushdata2_valid",
+      "description": "P2PK using non-minimal OP_PUSHDATA2 (0x4d 0x21 0x00) still exposes valid secp256k1 key (BIP-362 C43)",
+      "script_pubkey_hex": "4d21000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
     },
     {
       "id": "bare_multisig_1_of_1",
@@ -56,6 +98,20 @@
       "script_pubkey_hex": "52210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982103c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae",
       "spent_before": null,
       "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "bare_multisig_counterparty_mixed",
+      "description": "Bare 1-of-2 multisig with 1 valid secp256k1 pubkey and 1 fake data slot is EXPOSED_AT_REST",
+      "script_pubkey_hex": "512102a4c87fece0fad476ab5b230d9d68e1e0b86f51fb9a89a06695172989d82c1b922116000000010000000016c4b47004b000000000000000000000000000000000000052ae",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "bare_multisig_whitepaper_no_valid_key",
+      "description": "Bare 1-of-1 multisig holding only embedded data (no valid secp256k1 pubkey) fails closed to UNDETERMINED",
+      "script_pubkey_hex": "51213e0a7374617274787265660a3138323732370a2525454f460a000000000000000051ae",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
     },
     {
       "id": "bare_multisig_m_gt_n_malformed",
@@ -73,24 +129,52 @@
     },
     {
       "id": "p2tr_unspent",
-      "description": "Taproot (SegWit v1) exposes tweaked x-only pubkey at rest even when unspent",
+      "description": "Taproot (SegWit v1) with valid on-curve x-only pubkey exposes key at rest even when unspent",
       "script_pubkey_hex": "5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "spent_before": false,
       "expected_class": "EXPOSED_AT_REST"
     },
     {
       "id": "p2tr_unknown_spend_history",
-      "description": "Taproot (SegWit v1) with missing spend history is still EXPOSED_AT_REST",
-      "script_pubkey_hex": "5120bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "description": "Taproot (SegWit v1) with valid on-curve x-only pubkey and missing spend history is EXPOSED_AT_REST",
+      "script_pubkey_hex": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
       "spent_before": null,
       "expected_class": "EXPOSED_AT_REST"
     },
     {
+      "id": "p2tr_off_curve_zero_fail_closed",
+      "description": "Taproot (SegWit v1) with all-zero off-curve program holds no valid key and fails closed to UNDETERMINED (BIP-362 S09)",
+      "script_pubkey_hex": "51200000000000000000000000000000000000000000000000000000000000000000",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2tr_off_curve_bbbb_fail_closed",
+      "description": "Taproot (SegWit v1) with off-curve 0xbb.. program fails closed to UNDETERMINED (BIP-362 C33)",
+      "script_pubkey_hex": "5120bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "spent_before": null,
+      "expected_class": "UNDETERMINED"
+    },
+    {
       "id": "p2mr_bip360_segwit_v2",
-      "description": "BIP-360 P2MR (SegWit v2) hides key at rest; EXPOSED_ON_SPEND until PQ opcodes activate",
+      "description": "Unspent BIP-360 P2MR (SegWit v2) hides key at rest; EXPOSED_ON_SPEND until PQ opcodes activate",
       "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "spent_before": false,
       "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2mr_reused_unexamined_fail_closed",
+      "description": "P2MR with prior spends whose witnesses were not inspected fails closed to UNDETERMINED (BIP-362 H19)",
+      "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "spent_before": true,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2mr_unknown_history_fail_closed",
+      "description": "P2MR with unknown spend history fails closed to UNDETERMINED",
+      "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "spent_before": null,
+      "expected_class": "UNDETERMINED"
     },
     {
       "id": "p2pkh_unspent",
