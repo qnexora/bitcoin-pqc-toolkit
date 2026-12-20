@@ -25,7 +25,10 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Smoke test qw-btc-cli
+      - name: Smoke test qw-btc-cli (README commands)
         run: |
           cargo run -p qw-btc-cli -- classify bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0
+          cargo run -p qw-btc-cli -- classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           cargo run -p qw-btc-cli -- audit-file examples/sample-btc-inventory.csv
+          cargo run -p qw-btc-cli -- audit-file examples/sample-listunspent.json
+          cargo run -p qw-btc-cli -- p2mr build-tree 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798

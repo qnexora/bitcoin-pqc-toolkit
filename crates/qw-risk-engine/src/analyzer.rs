@@ -1,4 +1,7 @@
+use k256::PublicKey as Secp256k1PublicKey;
+use k256::schnorr::VerifyingKey as SchnorrVerifyingKey;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -242,27 +245,128 @@ struct ChainStats {
 
 // ── Address type detection ──────────────────────────────────────────
 
-/// Detect the Bitcoin address type from the address string format.
+/// Detect and strictly validate a Bitcoin address (or raw SEC1 public key hex).
+///
+/// Enforces full Bech32/Bech32m checksums, `Base58Check` double-SHA256 checksums,
+/// witness program lengths, and real secp256k1 curve-point checks (P2TR x-only
+/// and raw P2PK keys). Invalid or malformed strings fail closed to
+/// [`AddressType::Unknown`].
 #[must_use]
 pub fn detect_address_type(address: &str) -> AddressType {
-    if address.starts_with("bc1z") || address.starts_with("tb1z") {
-        AddressType::P2mr
-    } else if address.starts_with("bc1p") || address.starts_with("tb1p") {
-        AddressType::P2tr
-    } else if address.starts_with("bc1q") || address.starts_with("tb1q") {
-        if address.len() > 50 {
-            AddressType::P2wsh
-        } else {
-            AddressType::P2pkh
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return AddressType::Unknown;
+    }
+
+    // 1. SegWit Bech32 / Bech32m (bc, tb, bcrt)
+    if let Some(ty) = detect_segwit_address(trimmed) {
+        return ty;
+    }
+
+    // 2. Legacy Base58Check (P2PKH / P2SH mainnet & testnet)
+    if let Some(ty) = detect_base58check_address(trimmed) {
+        return ty;
+    }
+
+    // 3. Raw SEC1 public key hex (33-byte compressed or 65-byte uncompressed/hybrid)
+    if trimmed.len() == 66 || trimmed.len() == 130 {
+        if let Ok(bytes) = hex::decode(trimmed) {
+            if is_valid_sec1_pubkey(&bytes) {
+                return AddressType::P2pk;
+            }
         }
-    } else if address.starts_with('3') || address.starts_with('2') {
-        AddressType::P2sh
-    } else if address.starts_with('1') || address.starts_with('m') || address.starts_with('n') {
-        AddressType::P2pkh
-    } else if address.len() == 130 || address.len() == 66 {
-        AddressType::P2pk
-    } else {
-        AddressType::Unknown
+    }
+
+    AddressType::Unknown
+}
+
+fn detect_segwit_address(address: &str) -> Option<AddressType> {
+    let (hrp, version, program) = bech32::segwit::decode(address).ok()?;
+    let hrp_lower = hrp.as_str().to_ascii_lowercase();
+    if !matches!(hrp_lower.as_str(), "bc" | "tb" | "bcrt") {
+        return None;
+    }
+    match (version.to_u8(), program.len()) {
+        // P2WPKH shares P2PKH's hash-commitment exposure model in AddressType
+        (0, 20) => Some(AddressType::P2pkh),
+        (0, 32) => Some(AddressType::P2wsh),
+        (1, 32) => {
+            if SchnorrVerifyingKey::from_bytes(&program).is_ok() {
+                Some(AddressType::P2tr)
+            } else {
+                Some(AddressType::Unknown)
+            }
+        }
+        (2, 32) => Some(AddressType::P2mr),
+        _ => Some(AddressType::Unknown),
+    }
+}
+
+fn detect_base58check_address(address: &str) -> Option<AddressType> {
+    let raw = decode_base58(address)?;
+    if raw.len() != 25 {
+        return None;
+    }
+    let payload = &raw[..21];
+    let checksum = &raw[21..25];
+    let hash1 = Sha256::digest(payload);
+    let hash2 = Sha256::digest(hash1);
+    if &hash2[..4] != checksum {
+        return None;
+    }
+    match payload[0] {
+        0x00 | 0x6F => Some(AddressType::P2pkh),
+        0x05 | 0xC4 => Some(AddressType::P2sh),
+        _ => None,
+    }
+}
+
+fn decode_base58(s: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut bytes = Vec::with_capacity(s.len());
+    for ch in s.bytes() {
+        let mut carry = ALPHABET.iter().position(|&b| b == ch)?;
+        for byte in &mut bytes {
+            carry += usize::from(*byte) * 58;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *byte = (carry & 0xFF) as u8;
+            }
+            carry >>= 8;
+        }
+        while carry > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            bytes.push((carry & 0xFF) as u8);
+            carry >>= 8;
+        }
+    }
+    for ch in s.bytes() {
+        if ch == b'1' {
+            bytes.push(0);
+        } else {
+            break;
+        }
+    }
+    bytes.reverse();
+    Some(bytes)
+}
+
+fn is_valid_sec1_pubkey(bytes: &[u8]) -> bool {
+    match bytes.len() {
+        33 if matches!(bytes[0], 0x02 | 0x03) => Secp256k1PublicKey::from_sec1_bytes(bytes).is_ok(),
+        65 if bytes[0] == 0x04 => Secp256k1PublicKey::from_sec1_bytes(bytes).is_ok(),
+        65 if matches!(bytes[0], 0x06 | 0x07) => {
+            let y_is_odd = (bytes[64] & 1) == 1;
+            let expected_odd = bytes[0] == 0x07;
+            if y_is_odd != expected_odd {
+                return false;
+            }
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..].copy_from_slice(&bytes[1..]);
+            Secp256k1PublicKey::from_sec1_bytes(&uncompressed).is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -322,7 +426,37 @@ mod tests {
 
     #[test]
     fn detect_p2mr_testnet() {
-        assert_eq!(detect_address_type("tb1zabc123"), AddressType::P2mr);
+        let valid_tb_p2mr = bech32::segwit::encode(
+            bech32::Hrp::parse("tb").unwrap(),
+            bech32::Fe32::try_from(2u8).unwrap(),
+            &[0x11; 32],
+        )
+        .unwrap();
+        assert_eq!(detect_address_type(&valid_tb_p2mr), AddressType::P2mr);
+        // Invalid checksum/truncated testnet P2MR must fail closed to Unknown
+        assert_eq!(detect_address_type("tb1zabc123"), AddressType::Unknown);
+    }
+
+    #[test]
+    fn invalid_checksums_and_off_curve_p2tr_fail_closed_to_unknown() {
+        // Malformed Bech32m prefix must not be misclassified as P2TR
+        assert_eq!(detect_address_type("bc1pbad"), AddressType::Unknown);
+        // Valid Bech32m checksum but off-curve all-zero x-only point
+        let off_curve_p2tr = bech32::segwit::encode(
+            bech32::Hrp::parse("bc").unwrap(),
+            bech32::Fe32::try_from(1u8).unwrap(),
+            &[0x00; 32],
+        )
+        .unwrap();
+        assert_eq!(detect_address_type(&off_curve_p2tr), AddressType::Unknown);
+        // Corrupted Base58Check checksum (last char changed)
+        assert_eq!(
+            detect_address_type("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb"),
+            AddressType::Unknown
+        );
+        // Off-curve raw 33-byte hex must not be misclassified as P2PK
+        let off_curve_pk = format!("02{}", "42".repeat(32));
+        assert_eq!(detect_address_type(&off_curve_pk), AddressType::Unknown);
     }
 
     #[test]

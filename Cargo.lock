@@ -1406,6 +1406,7 @@ dependencies = [
 name = "qw-risk-engine"
 version = "0.1.0"
 dependencies = [
+ "bech32",
  "hex",
  "k256",
  "proptest",
@@ -1414,6 +1415,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",

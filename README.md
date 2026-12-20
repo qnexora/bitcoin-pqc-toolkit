@@ -33,16 +33,16 @@ cargo clippy --all-targets -- -D warnings
 # Build the release CLI
 cargo build --release -p qw-btc-cli
 
-# 1. Classify a Bitcoin address or raw scriptPubKey per BIP-362
+# 1. Classify a Bitcoin address or raw scriptPubKey per BIP-362 v0.8.1
 ./target/release/qw-btc-cli classify bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0
-./target/release/qw-btc-cli classify --script 5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+./target/release/qw-btc-cli classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 # 2. Batch-audit a CSV/TXT inventory or Bitcoin Core `listunspent` JSON completely offline
 ./target/release/qw-btc-cli audit-file examples/sample-btc-inventory.csv
 ./target/release/qw-btc-cli audit-file examples/sample-listunspent.json
 
-# 3. Validate or build a BIP-360 Draft v0.12.1 depth-1 P2MR script tree
-./target/release/qw-btc-cli p2mr build-tree 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+# 3. Validate or build an experimental BIP-360 depth-1 P2MR script tree (defaults to testnet `tb1z...`)
+./target/release/qw-btc-cli p2mr build-tree 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
 
 # 4. Reproduce the 10-algorithm Bitcoin PQC benchmark locally
 ./target/release/qw-btc-cli benchmark --iterations 20

@@ -34,8 +34,8 @@ qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362), BIP-360 v0.12.1 & P
 USAGE:
   qw-btc-cli classify <address | script:<hex>> [--spent | --unspent] [--json]
   qw-btc-cli audit-file <csv|txt|listunspent.json> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
-  qw-btc-cli p2mr check-addr <bc1z... | tb1z...>
-  qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network mainnet|testnet]
+  qw-btc-cli p2mr check-addr <tb1z... | bc1z...>
+  qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network testnet|mainnet]
   qw-btc-cli benchmark [--iterations <N>] [--slow-iterations <M>] [--json | --markdown]
   qw-btc-cli help
 ";
@@ -201,8 +201,16 @@ fn cmd_p2mr<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
                 .ok_or_else(|| "missing P2MR address for `p2mr check-addr`".to_string())?;
             let decoded = decode_p2mr_address(addr_str).map_err(|e| e.to_string())?;
             let spk = build_p2mr_script_pubkey(&decoded.merkle_root);
-            writeln!(out, "Status:       VALID BIP-360 P2MR (SegWit v2)")
-                .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Status:       VALID FORMAT — EXPERIMENTAL BIP-360 P2MR (SegWit v2)"
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Warning:      NOT activated on Bitcoin mainnet; do NOT send real funds to SegWit v2 outputs."
+            )
+            .map_err(|e| e.to_string())?;
             writeln!(out, "HRP:          {}", decoded.hrp).map_err(|e| e.to_string())?;
             writeln!(out, "Merkle root:  {}", hex::encode(decoded.merkle_root))
                 .map_err(|e| e.to_string())?;
@@ -213,14 +221,15 @@ fn cmd_p2mr<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             let pk_hex = args.get(1).ok_or_else(|| {
                 "missing compressed 33-byte pubkey hex for `p2mr build-tree`".to_string()
             })?;
-            let mut hrp = "bc";
+            // Default to testnet (`tb`) to avoid generating unactivated mainnet `bc1z...` addresses by default.
+            let mut hrp = "tb";
             if args.get(2).map(String::as_str) == Some("--network") {
                 hrp = match args.get(3).map(String::as_str) {
                     Some("mainnet") => "bc",
                     Some("testnet") => "tb",
                     Some(other) => {
                         return Err(format!(
-                            "unknown network '{other}' (use mainnet or testnet)"
+                            "unknown network '{other}' (use testnet or mainnet)"
                         ));
                     }
                     None => return Err("missing value for --network".into()),
@@ -238,7 +247,12 @@ fn cmd_p2mr<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             let verified = verify_merkle_proof(&proof, &root);
             writeln!(
                 out,
-                "Spec:           BIP-360 Draft v0.12.1 (depth-1 tree; depth=0 forbidden)"
+                "Spec:           BIP-360 Draft v0.12.1 (depth-1 default wallet tree)"
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Warning:        EXPERIMENTAL — SegWit v2 P2MR is NOT activated on mainnet; do NOT send real funds."
             )
             .map_err(|e| e.to_string())?;
             writeln!(out, "Address:        {}", addr.address).map_err(|e| e.to_string())?;
@@ -345,10 +359,11 @@ mod tests {
 
     #[test]
     fn p2mr_build_tree_and_check_addr_roundtrip() {
-        let pk_hex = format!("02{}", "42".repeat(32));
-        let built = run_str(&["p2mr", "build-tree", &pk_hex, "--network", "testnet"]).unwrap();
+        let pk_hex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let built = run_str(&["p2mr", "build-tree", pk_hex]).unwrap();
         assert!(built.contains("Proof depth:    1"), "{built}");
         assert!(built.contains("Proof verified: true"), "{built}");
+        assert!(built.contains("NOT activated on mainnet"), "{built}");
 
         let addr_line = built
             .lines()
@@ -357,8 +372,14 @@ mod tests {
             .split_whitespace()
             .nth(1)
             .unwrap();
+        // Defaults to testnet `tb1z...`
+        assert!(addr_line.starts_with("tb1z"), "{addr_line}");
         let checked = run_str(&["p2mr", "check-addr", addr_line]).unwrap();
-        assert!(checked.contains("VALID BIP-360 P2MR"), "{checked}");
+        assert!(checked.contains("EXPERIMENTAL BIP-360 P2MR"), "{checked}");
+        assert!(
+            checked.contains("NOT activated on Bitcoin mainnet"),
+            "{checked}"
+        );
     }
 
     #[test]
