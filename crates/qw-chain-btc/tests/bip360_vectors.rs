@@ -1,7 +1,8 @@
 use qw_chain_btc::address::{
-    MAX_MERKLE_TREE_DEPTH, MerkleProof, build_checksig_leaf_script, build_p2mr_script_pubkey,
-    build_p2mr_witness, decode_p2mr_address, default_p2mr_tree, generate_p2mr_address,
-    p2mr_xonly_key, verify_merkle_proof, verify_p2mr_control_block,
+    Bip360Version, LEAF_VERSION, MAX_MERKLE_TREE_DEPTH, MerkleProof, build_checksig_leaf_script,
+    build_p2mr_script_pubkey, build_p2mr_witness, decode_p2mr_address, default_p2mr_tree,
+    generate_p2mr_address, p2mr_xonly_key, tapbranch_hash, tapleaf_hash, verify_merkle_proof,
+    verify_p2mr_control_block, verify_p2mr_control_block_for_version,
 };
 use qw_common::algorithm::Algorithm;
 use qw_common::types::PublicKey;
@@ -153,4 +154,99 @@ fn bip360_adversarial_control_block_negative_vectors_are_rejected() {
         (MAX_MERKLE_TREE_DEPTH + 1) * 32,
     ));
     assert!(verify_p2mr_control_block(&too_deep, &witness.script, &root).is_err());
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &too_deep,
+            &witness.script,
+            &root,
+            Bip360Version::DraftV0_13_0,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn bip360_v013_supports_depth0_and_exact_depth128_boundary() {
+    let pk = PublicKey {
+        algorithm: Algorithm::EcdsaSecp256k1,
+        bytes: hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap(),
+    };
+    let xonly = p2mr_xonly_key(&pk).unwrap();
+    let leaf_script = build_checksig_leaf_script(&xonly);
+    let leaf_hash = tapleaf_hash(LEAF_VERSION, &leaf_script);
+
+    // Depth-0 control block: single byte 0xC1 (leaf_version 0xC0 | P2MR flag bit 0x01)
+    let depth0_cb = [LEAF_VERSION | 0x01];
+
+    // v0.12.1 rejects depth-0; v0.13.0 accepts depth-0 when root == leaf_hash
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &depth0_cb,
+            &leaf_script,
+            &leaf_hash,
+            Bip360Version::DraftV0_12_1,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &depth0_cb,
+            &leaf_script,
+            &leaf_hash,
+            Bip360Version::DraftV0_13_0,
+        )
+        .is_ok()
+    );
+
+    // Even under v0.13.0, wrong control flag bit (0xC0) or wrong root must fail
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &[LEAF_VERSION],
+            &leaf_script,
+            &leaf_hash,
+            Bip360Version::DraftV0_13_0,
+        )
+        .is_err()
+    );
+    let mut wrong_root = leaf_hash;
+    wrong_root[0] ^= 0xFF;
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &depth0_cb,
+            &leaf_script,
+            &wrong_root,
+            Bip360Version::DraftV0_13_0,
+        )
+        .is_err()
+    );
+
+    // Exact maximum boundary depth = 128 must succeed under both v0.12.1 and v0.13.0
+    let mut cb128 = Vec::with_capacity(1 + MAX_MERKLE_TREE_DEPTH * 32);
+    cb128.push(LEAF_VERSION | 0x01);
+    let mut expected_root = leaf_hash;
+    for i in 0..MAX_MERKLE_TREE_DEPTH {
+        #[allow(clippy::cast_possible_truncation)]
+        let sibling = [i as u8; 32];
+        cb128.extend_from_slice(&sibling);
+        expected_root = tapbranch_hash(&expected_root, &sibling);
+    }
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &cb128,
+            &leaf_script,
+            &expected_root,
+            Bip360Version::DraftV0_12_1,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_p2mr_control_block_for_version(
+            &cb128,
+            &leaf_script,
+            &expected_root,
+            Bip360Version::DraftV0_13_0,
+        )
+        .is_ok()
+    );
 }

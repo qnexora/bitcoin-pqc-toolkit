@@ -16,7 +16,8 @@ const TAG_TAPLEAF: &[u8] = b"TapLeaf";
 const TAG_TAPBRANCH: &[u8] = b"TapBranch";
 
 /// Default leaf version for P2MR tapscript.
-const LEAF_VERSION: u8 = 0xC0;
+/// Standard BIP-342 tapscript leaf version (`0xC0`).
+pub const LEAF_VERSION: u8 = 0xC0;
 
 /// Length of a compressed SEC1 secp256k1 public key (`0x02`/`0x03` prefix +
 /// 32-byte x coordinate).
@@ -99,7 +100,9 @@ fn encode_compact_size(buf: &mut Vec<u8>, value: usize) {
 /// Compute the `TapLeaf` hash for a script.
 ///
 /// BIP-341/BIP-360 preimage: `leaf_version || compact_size(len(script)) || script`.
-fn tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
+/// Compute the BIP-341/360 `TapLeaf` tagged hash for a leaf script.
+#[must_use]
+pub fn tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
     let mut data = Vec::with_capacity(1 + 9 + script.len());
     data.push(leaf_version);
     encode_compact_size(&mut data, script.len());
@@ -109,7 +112,9 @@ fn tapleaf_hash(leaf_version: u8, script: &[u8]) -> [u8; 32] {
 
 /// Compute the `TapBranch` hash from two child hashes.
 /// Children are sorted lexicographically before hashing.
-fn tapbranch_hash(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+/// Compute the BIP-341/360 lexicographically-sorted `TapBranch` tagged hash.
+#[must_use]
+pub fn tapbranch_hash(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     let (left, right) = if a <= b { (a, b) } else { (b, a) };
     let mut data = [0u8; 64];
     data[..32].copy_from_slice(left);
@@ -389,29 +394,43 @@ pub fn build_two_leaf_tree(
 /// Maximum Merkle tree depth permitted by BIP-341 / BIP-360 script trees.
 pub const MAX_MERKLE_TREE_DEPTH: usize = 128;
 
-/// Verify a wire-encoded BIP-360 Draft v0.12.1 P2MR control block against a
-/// leaf script and expected 32-byte Merkle root.
+/// BIP-360 consensus specification version governing depth-0 P2MR control blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bip360Version {
+    /// Draft v0.12.0 / v0.12.1: depth-0 (1-byte, empty Merkle path) P2MR trees
+    /// were treated as anyone-can-spend and rejected by the verifier.
+    DraftV0_12_1,
+    /// Draft v0.13.0 (2026-12-04): restores normal script execution for depth-0
+    /// P2MR trees (`control_block = [leaf_version | 0x01]`, `m = 0`), while
+    /// wallets may still default to depth-1 trees by policy.
+    DraftV0_13_0,
+}
+
+/// Verify a wire-encoded BIP-360 P2MR control block against a leaf script and
+/// expected 32-byte Merkle root under the specified [`Bip360Version`].
 ///
 /// Enforces:
-/// 1. Control block has at least 33 bytes (1-byte header + at least one 32-byte
-///    sibling hash), rejecting depth-0 empty Merkle paths (anyone-can-spend).
-/// 2. `(control_block.len() - 1) % 32 == 0` and tree depth `<= 128`.
+/// 1. Control block is non-empty, length is `1 + 32 * m` with `m <= 128`.
+/// 2. Under [`Bip360Version::DraftV0_12_1`], rejects `m == 0` (1-byte empty path);
+///    under [`Bip360Version::DraftV0_13_0`], permits `m == 0` and checks
+///    `TapLeaf(leaf_version, leaf_script) == expected_merkle_root`.
 /// 3. Lowest header bit is `1` (P2MR control-block flag) and leaf version is
 ///    extracted via `control_block[0] & 0xFE`.
-/// 4. Recomputing `TapLeaf(leaf_version, leaf_script)` folded with each 32-byte
-///    sibling via `TapBranch` matches `expected_merkle_root`.
+/// 4. Folding `TapLeaf(leaf_version, leaf_script)` with each 32-byte sibling via
+///    `TapBranch` matches `expected_merkle_root`.
 ///
 /// # Errors
 /// Returns `ChainError::Address` describing the violated control-block invariant.
-pub fn verify_p2mr_control_block(
+pub fn verify_p2mr_control_block_for_version(
     control_block: &[u8],
     leaf_script: &[u8],
     expected_merkle_root: &[u8; 32],
+    version: Bip360Version,
 ) -> Result<(), ChainError> {
     if control_block.is_empty() {
         return Err(ChainError::Address("empty P2MR control block".into()));
     }
-    if control_block.len() == 1 {
+    if control_block.len() == 1 && version == Bip360Version::DraftV0_12_1 {
         return Err(ChainError::Address(
             "BIP-360 Draft v0.12.1 rejects depth-0 (1-byte, empty Merkle path) P2MR control blocks"
                 .into(),
@@ -450,6 +469,25 @@ pub fn verify_p2mr_control_block(
         ));
     }
     Ok(())
+}
+
+/// Verify a wire-encoded BIP-360 Draft v0.12.1 P2MR control block (rejecting
+/// depth-0 empty Merkle paths). For BIP-360 v0.13.0 depth-0 support, call
+/// [`verify_p2mr_control_block_for_version`] with [`Bip360Version::DraftV0_13_0`].
+///
+/// # Errors
+/// Returns `ChainError::Address` describing the violated control-block invariant.
+pub fn verify_p2mr_control_block(
+    control_block: &[u8],
+    leaf_script: &[u8],
+    expected_merkle_root: &[u8; 32],
+) -> Result<(), ChainError> {
+    verify_p2mr_control_block_for_version(
+        control_block,
+        leaf_script,
+        expected_merkle_root,
+        Bip360Version::DraftV0_12_1,
+    )
 }
 
 /// Verify a Merkle proof against a root.
