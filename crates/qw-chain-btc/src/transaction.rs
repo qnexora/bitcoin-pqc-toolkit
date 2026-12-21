@@ -408,31 +408,215 @@ pub fn txid_display_hex(txid: &[u8; 32]) -> String {
     hex::encode(bytes)
 }
 
-/// Deserialize a transaction from raw bytes.
+/// Strict wire cursor for zero-unsafe Bitcoin transaction deserialization.
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], ChainError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| ChainError::TransactionBuild("wire length overflow".into()))?;
+        if end > self.data.len() {
+            return Err(ChainError::TransactionBuild(format!(
+                "unexpected EOF: need {len} bytes at offset {}, only {} remaining",
+                self.pos,
+                self.remaining()
+            )));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ChainError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, ChainError> {
+        let bytes: [u8; 2] = self
+            .read_exact(2)?
+            .try_into()
+            .map_err(|_| ChainError::TransactionBuild("invalid u16 bytes".into()))?;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, ChainError> {
+        let bytes: [u8; 4] = self
+            .read_exact(4)?
+            .try_into()
+            .map_err(|_| ChainError::TransactionBuild("invalid u32 bytes".into()))?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, ChainError> {
+        let bytes: [u8; 8] = self
+            .read_exact(8)?
+            .try_into()
+            .map_err(|_| ChainError::TransactionBuild("invalid u64 bytes".into()))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Read a strictly canonical Bitcoin `CompactSize` integer.
+    fn read_varint(&mut self) -> Result<usize, ChainError> {
+        let prefix = self.read_u8()?;
+        let val: u64 = match prefix {
+            0..=0xFC => u64::from(prefix),
+            0xFD => {
+                let v = u64::from(self.read_u16_le()?);
+                if v < 0xFD {
+                    return Err(ChainError::TransactionBuild(
+                        "non-canonical CompactSize (0xFD prefix for value < 253)".into(),
+                    ));
+                }
+                v
+            }
+            0xFE => {
+                let v = u64::from(self.read_u32_le()?);
+                if v <= 0xFFFF {
+                    return Err(ChainError::TransactionBuild(
+                        "non-canonical CompactSize (0xFE prefix for value <= 0xFFFF)".into(),
+                    ));
+                }
+                v
+            }
+            0xFF => {
+                let v = self.read_u64_le()?;
+                if v <= 0xFFFF_FFFF {
+                    return Err(ChainError::TransactionBuild(
+                        "non-canonical CompactSize (0xFF prefix for value <= 0xFFFFFFFF)".into(),
+                    ));
+                }
+                v
+            }
+        };
+        let as_usize = usize::try_from(val)
+            .map_err(|_| ChainError::TransactionBuild("CompactSize exceeds usize".into()))?;
+        if as_usize > self.remaining() {
+            return Err(ChainError::TransactionBuild(format!(
+                "CompactSize length {as_usize} exceeds remaining {} wire bytes",
+                self.remaining()
+            )));
+        }
+        Ok(as_usize)
+    }
+
+    fn read_var_bytes(&mut self) -> Result<Vec<u8>, ChainError> {
+        let len = self.read_varint()?;
+        Ok(self.read_exact(len)?.to_vec())
+    }
+}
+
+/// Deserialize a Bitcoin transaction from raw legacy or BIP-144 `SegWit` wire bytes.
+///
+/// Validates canonical `CompactSize` encodings, non-empty input/output lists,
+/// `SegWit` marker/flag bytes, full input/output/witness structures, and rejects
+/// trailing garbage bytes.
 ///
 /// # Errors
-/// Returns `ChainError::TransactionBuild` if the data is malformed.
+/// Returns `ChainError::TransactionBuild` if the wire bytes are truncated,
+/// non-canonical, or structurally malformed.
 pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
     if data.len() < 10 {
         return Err(ChainError::TransactionBuild("data too short".into()));
     }
 
-    let version = u32::from_le_bytes(
-        data[0..4]
-            .try_into()
-            .map_err(|_| ChainError::TransactionBuild("invalid version bytes".into()))?,
-    );
+    let mut reader = WireReader::new(data);
+    let version = reader.read_u32_le()?;
 
-    // For now, validate basic structure
+    // Detect BIP-144 SegWit marker (0x00) + flag (0x01)
+    let has_witness = if reader.peek() == Some(0x00) {
+        let _marker = reader.read_u8()?;
+        let flag = reader.read_u8()?;
+        if flag != 0x01 {
+            return Err(ChainError::TransactionBuild(format!(
+                "invalid SegWit flag byte {flag:#04x} (expected 0x01)"
+            )));
+        }
+        true
+    } else {
+        false
+    };
+
+    let input_count = reader.read_varint()?;
+    if input_count == 0 {
+        return Err(ChainError::TransactionBuild(
+            "transaction must contain at least one input".into(),
+        ));
+    }
+    let mut inputs = Vec::with_capacity(input_count);
+    for _ in 0..input_count {
+        let mut txid_bytes: [u8; 32] = reader
+            .read_exact(32)?
+            .try_into()
+            .map_err(|_| ChainError::TransactionBuild("invalid outpoint txid".into()))?;
+        txid_bytes.reverse(); // wire (little-endian) -> display (big-endian)
+        let vout = reader.read_u32_le()?;
+        let _script_sig = reader.read_var_bytes()?;
+        let sequence = reader.read_u32_le()?;
+        inputs.push(TxInput {
+            txid: hex::encode(txid_bytes),
+            vout,
+            witness: Vec::new(),
+            sequence,
+        });
+    }
+
+    let output_count = reader.read_varint()?;
+    if output_count == 0 {
+        return Err(ChainError::TransactionBuild(
+            "transaction must contain at least one output".into(),
+        ));
+    }
+    let mut outputs = Vec::with_capacity(output_count);
+    for _ in 0..output_count {
+        let value = reader.read_u64_le()?;
+        let script_pubkey = reader.read_var_bytes()?;
+        outputs.push(TxOutput {
+            value,
+            script_pubkey,
+        });
+    }
+
+    if has_witness {
+        for input in &mut inputs {
+            let stack_len = reader.read_varint()?;
+            let mut stack = Vec::with_capacity(stack_len);
+            for _ in 0..stack_len {
+                stack.push(reader.read_var_bytes()?);
+            }
+            input.witness = stack;
+        }
+    }
+
+    let locktime = reader.read_u32_le()?;
+    if reader.remaining() != 0 {
+        return Err(ChainError::TransactionBuild(format!(
+            "unexpected {} trailing byte(s) after transaction locktime",
+            reader.remaining()
+        )));
+    }
+
     Ok(Transaction {
         version,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        locktime: u32::from_le_bytes(
-            data[data.len() - 4..]
-                .try_into()
-                .map_err(|_| ChainError::TransactionBuild("invalid locktime bytes".into()))?,
-        ),
+        inputs,
+        outputs,
+        locktime,
     })
 }
 
@@ -487,16 +671,29 @@ mod tests {
 
     #[test]
     fn serialize_deserialize_preserves_version_and_locktime() {
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
         let tx = Transaction {
             version: 2,
-            inputs: vec![],
-            outputs: vec![],
+            inputs: vec![TxInput {
+                txid: "ab".repeat(32),
+                vout: 0,
+                witness: vec![],
+                sequence: 0xFFFF_FFFE,
+            }],
+            outputs: vec![TxOutput {
+                value: 100_000,
+                script_pubkey: build_p2mr_script_pubkey(&dest.merkle_root),
+            }],
             locktime: 42,
         };
         let raw = serialize_transaction(&tx).unwrap();
         let restored = deserialize_transaction(&raw).unwrap();
         assert_eq!(restored.version, 2);
         assert_eq!(restored.locktime, 42);
+        assert_eq!(restored.inputs.len(), 1);
+        assert_eq!(restored.inputs[0].txid, tx.inputs[0].txid);
+        assert_eq!(restored.outputs.len(), 1);
+        assert_eq!(restored.outputs[0].value, 100_000);
     }
 
     // ── Exact wire serialization + canonical txid ────────────────────
@@ -921,5 +1118,124 @@ mod tests {
             &proof,
         );
         assert!(result.is_err());
+    }
+
+    // ── Full wire deserialization roundtrip & malformed rejection ────
+
+    #[test]
+    fn deserialize_segwit_and_legacy_roundtrip_all_fields() {
+        let provider = EcdsaProvider;
+        let kp = provider.generate_keypair().unwrap();
+        let addr = generate_p2mr_address(&kp.public_key, "tb").unwrap();
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
+
+        let first_utxo = Utxo {
+            txid: "11".repeat(32),
+            vout: 0,
+            value: 800_000,
+            script_pubkey: build_p2mr_script_pubkey(&addr.merkle_root),
+        };
+        let second_utxo = Utxo {
+            txid: "22".repeat(32),
+            vout: 3,
+            value: 400_000,
+            script_pubkey: build_p2mr_script_pubkey(&addr.merkle_root),
+        };
+        let utxos = vec![first_utxo, second_utxo];
+        let params = P2mrTxParams {
+            utxos: &utxos,
+            destination: &dest,
+            amount: 900_000,
+            change_address: &addr,
+            fee_rate_sat_per_vbyte: 10,
+        };
+        let mut tx = build_unsigned_transaction(&params).unwrap();
+        tx.locktime = 875_000;
+        let (_root, proof) = crate::address::default_p2mr_tree(&kp.public_key).unwrap();
+        sign_p2mr_input(&mut tx, 0, &utxos, &kp.secret_key, &kp.public_key, &proof).unwrap();
+        sign_p2mr_input(&mut tx, 1, &utxos, &kp.secret_key, &kp.public_key, &proof).unwrap();
+
+        // 1. Full BIP-144 SegWit roundtrip
+        let wire = serialize_transaction(&tx).unwrap();
+        let decoded = deserialize_transaction(&wire).unwrap();
+        assert_eq!(decoded.version, tx.version);
+        assert_eq!(decoded.locktime, tx.locktime);
+        assert_eq!(decoded.inputs.len(), 2);
+        assert_eq!(decoded.outputs.len(), tx.outputs.len());
+        for (a, b) in decoded.inputs.iter().zip(tx.inputs.iter()) {
+            assert_eq!(a.txid, b.txid);
+            assert_eq!(a.vout, b.vout);
+            assert_eq!(a.sequence, b.sequence);
+            assert_eq!(a.witness, b.witness);
+        }
+        for (a, b) in decoded.outputs.iter().zip(tx.outputs.iter()) {
+            assert_eq!(a.value, b.value);
+            assert_eq!(a.script_pubkey, b.script_pubkey);
+        }
+        assert_eq!(serialize_transaction(&decoded).unwrap(), wire);
+        assert_eq!(compute_txid(&decoded).unwrap(), compute_txid(&tx).unwrap());
+
+        // 2. Legacy (non-witness) roundtrip
+        let legacy = serialize_tx_legacy(&tx).unwrap();
+        let decoded_legacy = deserialize_transaction(&legacy).unwrap();
+        assert_eq!(decoded_legacy.inputs.len(), 2);
+        assert!(decoded_legacy.inputs.iter().all(|i| i.witness.is_empty()));
+        assert_eq!(
+            compute_txid(&decoded_legacy).unwrap(),
+            compute_txid(&tx).unwrap()
+        );
+    }
+
+    #[test]
+    fn deserialize_rejects_malformed_wire_inputs() {
+        let addr = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TxInput {
+                txid: "aa".repeat(32),
+                vout: 1,
+                witness: vec![vec![0xDE, 0xAD]],
+                sequence: 0xFFFF_FFFF,
+            }],
+            outputs: vec![TxOutput {
+                value: 50_000,
+                script_pubkey: build_p2mr_script_pubkey(&addr.merkle_root),
+            }],
+            locktime: 0,
+        };
+        let wire = serialize_transaction(&tx).unwrap();
+
+        // 1. Truncated buffer
+        assert!(deserialize_transaction(&wire[..wire.len() - 1]).is_err());
+
+        // 2. Trailing garbage bytes
+        let mut trailing = wire.clone();
+        trailing.push(0x00);
+        assert!(deserialize_transaction(&trailing).is_err());
+
+        // 3. Invalid SegWit flag byte (0x00, 0x02 instead of 0x00, 0x01)
+        let mut bad_flag = wire.clone();
+        bad_flag[5] = 0x02;
+        assert!(deserialize_transaction(&bad_flag).is_err());
+
+        // 4. Non-canonical CompactSize (0xFD 0x01 0x00 for input count 1)
+        let mut non_canonical = vec![0x02, 0x00, 0x00, 0x00, 0xFD, 0x01, 0x00];
+        non_canonical.extend_from_slice(&[0u8; 60]);
+        assert!(deserialize_transaction(&non_canonical).is_err());
+
+        // 5. Absurd CompactSize claiming gigabytes (must fail without OOM)
+        let mut huge_len = vec![0x02, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF, 0x7F];
+        huge_len.extend_from_slice(&[0u8; 20]);
+        assert!(deserialize_transaction(&huge_len).is_err());
+
+        // 6. Zero outputs rejected
+        let mut zero_outputs = vec![0x02, 0x00, 0x00, 0x00, 0x01];
+        zero_outputs.extend_from_slice(&[0x11; 32]);
+        zero_outputs.extend_from_slice(&0u32.to_le_bytes());
+        zero_outputs.push(0x00); // empty scriptSig
+        zero_outputs.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zero_outputs.push(0x00); // 0 outputs
+        zero_outputs.extend_from_slice(&0u32.to_le_bytes());
+        assert!(deserialize_transaction(&zero_outputs).is_err());
     }
 }

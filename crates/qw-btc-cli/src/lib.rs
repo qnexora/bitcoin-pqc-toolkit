@@ -303,7 +303,7 @@ fn cmd_p2mr<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             let verified = verify_merkle_proof(&proof, &root);
             writeln!(
                 out,
-                "Spec:           BIP-360 Draft v0.12.1 (depth-1 default wallet tree)"
+                "Spec:           BIP-360 v0.13.0 (depth-1 default wallet policy)"
             )
             .map_err(|e| e.to_string())?;
             writeln!(
