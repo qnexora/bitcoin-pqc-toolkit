@@ -1,8 +1,8 @@
 //! Offline Bitcoin Post-Quantum Toolkit (`qw-btc-cli`).
 //!
 //! Zero-network, zero-private-key-upload command-line toolkit for:
-//! - BIP-362 output/address exposure classification (`classify`, `audit-file`)
-//! - BIP-360 Draft v0.12.1 P2MR address/tree verification (`p2mr`)
+//! - BIP-362 v0.8.1 output/address exposure classification (`classify`, `audit-file`)
+//! - BIP-360 (`v0.12.1` / `v0.13.0`) P2MR address/tree verification (`p2mr`)
 //! - Reproducible NIST PQC signature & Bitcoin migration benchmarks (`benchmark`)
 
 pub mod audit;
@@ -34,8 +34,10 @@ use crate::utxo::{
     render_utxo_audit_markdown,
 };
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const USAGE: &str = "\
-qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362 v0.8.1), BIP-360 v0.12.1 & PQC Benchmark Toolkit
+qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362 v0.8.1), BIP-360 v0.13.0 & PQC Benchmark Toolkit
 
 USAGE:
   qw-btc-cli classify <address | script:<hex> | descriptor> [--spent | --unspent] [--json]
@@ -43,6 +45,7 @@ USAGE:
   qw-btc-cli p2mr check-addr <tb1z... | bc1z...>
   qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network testnet|mainnet]
   qw-btc-cli benchmark [--iterations <N>] [--slow-iterations <M>] [--json | --markdown]
+  qw-btc-cli --version
   qw-btc-cli help
 ";
 
@@ -59,6 +62,10 @@ pub fn run<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
     match cmd {
         "help" | "-h" | "--help" => {
             writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "version" | "-V" | "--version" => {
+            writeln!(out, "qw-btc-cli {VERSION}").map_err(|e| e.to_string())?;
             Ok(())
         }
         "classify" => cmd_classify(&args[1..], out),
@@ -388,6 +395,15 @@ mod tests {
         let mut buf = Vec::new();
         run(&owned, &mut buf)?;
         String::from_utf8(buf).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn version_flags_print_package_version() {
+        let expected = format!("qw-btc-cli {}", env!("CARGO_PKG_VERSION"));
+        for flag in ["--version", "-V", "version"] {
+            let out = run_str(&[flag]).unwrap();
+            assert_eq!(out.trim(), expected);
+        }
     }
 
     #[test]

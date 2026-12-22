@@ -21,4 +21,4 @@ Include:
 * `#![deny(unsafe_code)]` is enforced workspace-wide.
 * Secret keys implement `ZeroizeOnDrop` and intentionally omit `Debug` and `Clone`.
 * Offline exposure classification is strictly **fail-closed**: missing spend history for hash-commitment outputs must return `UNDETERMINED` / `Unknown`, never `Safe`.
-* BIP-360 P2MR witnesses with empty Merkle proof (`depth = 0`) are explicitly rejected per Draft v0.12.1.
+* BIP-360 P2MR wallet/CLI construction defaults to depth-1 script trees (`default_p2mr_tree`), and `verify_p2mr_control_block` rejects empty Merkle proofs (`depth = 0`) per Draft `v0.12.1`; callers needing Draft `v0.13.0` (`depth = 0..=128`) verification must opt in explicitly via `verify_p2mr_control_block_for_version(..., Bip360Version::DraftV0_13_0)`.

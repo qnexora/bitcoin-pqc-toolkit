@@ -27,6 +27,7 @@ jobs:
         run: cargo test --workspace
       - name: Smoke test qw-btc-cli (README commands)
         run: |
+          cargo run -p qw-btc-cli -- --version
           cargo run -p qw-btc-cli -- classify bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0
           cargo run -p qw-btc-cli -- classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           cargo run -p qw-btc-cli -- audit-file examples/sample-btc-inventory.csv
