@@ -25,7 +25,7 @@ Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bi
 
 ## Prebuilt Binaries (No Rust Toolchain Required)
 
-Prebuilt `qw-btc-cli` binaries for Linux (`x86_64`), macOS (`aarch64` Apple Silicon & `x86_64`), and Windows (`x86_64`) are published on the [GitHub Releases](https://github.com/qnexora/bitcoin-pqc-toolkit/releases) page alongside a `SHA256SUMS` manifest:
+Prebuilt `qw-btc-cli` binaries for Linux (`x86_64`), macOS (`aarch64` Apple Silicon), and Windows (`x86_64`) are published on the [GitHub Releases](https://github.com/qnexora/bitcoin-pqc-toolkit/releases) page alongside a `SHA256SUMS` manifest (other architectures can build from source below):
 
 ```bash
 # Verify archive integrity before running
