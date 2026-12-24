@@ -1,10 +1,10 @@
-//! Offline Bitcoin Core `listunspent` JSON UTXO-set auditor under BIP-362 v0.8.1.
+//! Offline Bitcoin Core `listunspent` JSON UTXO-set auditor under BIP-362 (ref `v0.9.0`).
 //!
 //! Parses standard Bitcoin Core `bitcoin-cli listunspent` JSON arrays locally
 //! (zero network calls, zero private keys), validates unique outpoints and exact
 //! fixed-point satoshi amounts, aggregates positive per-script reuse evidence
 //! before computing totals, classifies each UTXO under fail-closed BIP-362
-//! v0.8.1 rules, and detects same-script cross-output linkage clusters.
+//! (ref `v0.9.0`) rules, and detects same-script cross-output linkage clusters.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use qw_risk_engine::bip362::{
-    BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass, classify_script_pubkey,
+    BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
+    classify_script_pubkey,
 };
 
 use crate::audit::{
@@ -199,7 +200,7 @@ struct ScriptEvidence {
     any_reused_false: bool,
 }
 
-/// Audit a slice of Bitcoin Core `listunspent` UTXOs offline under BIP-362 v0.8.1.
+/// Audit a slice of Bitcoin Core `listunspent` UTXOs offline under BIP-362 (ref `v0.9.0`).
 ///
 /// Enforces unique outpoints, exact fixed-point satoshi parsing, and consistent
 /// per-script positive-evidence aggregation before computing totals.
@@ -271,9 +272,11 @@ fn build_report_from_parsed(
 
     for item in parsed {
         let ev = script_evidence.get(&item.spk_clean).copied_or_default_ref();
-        // Per BIP-362 v0.8.1:
+        // Per BIP-362 (ref v0.9.0):
         // - Positive `reused: true` on ANY UTXO sharing this script establishes a
-        //   confirmed script spend across every sibling UTXO (keeping totals consistent).
+        //   confirmed script spend across every sibling UTXO (keeping totals consistent;
+        //   P2PKH/P2WPKH upgrade to EXPOSED_AT_REST while P2SH/P2WSH/P2MR stay
+        //   UNDETERMINED until revealed scripts/leaves are inspected).
         // - Wallet-local `reused: false` cannot prove absence of cross-script key
         //   publication (e.g., key exposed earlier in P2PK) or unindexed history, so
         //   it fails closed to `None` (UNDETERMINED) for hash-commitment scripts.
@@ -292,7 +295,7 @@ fn build_report_from_parsed(
         {
             bip362.evidence.push(
                 "Bitcoin Core `reused: false` is wallet-local and does not rule out cross-script \
-                 key publication or external chain history (fail-closed per BIP-362 v0.8.1)"
+                 key publication or external chain history (fail-closed per BIP-362 ref v0.9.0)"
                     .into(),
             );
         }
@@ -500,7 +503,8 @@ pub fn render_utxo_audit_markdown(report: &UtxoAuditReport) -> String {
          the same `scriptPubKey`. Wallet-local `reused: false` flags cannot rule out cross-script \
          key exposure or unindexed chain history, so hash-commitment UTXOs fail closed as \
          `UNDETERMINED` until verified against a complete chain history index. Do not collapse \
-         multisig or timelocked custody policies into single-sig outputs when planning migrations."
+         multisig or timelocked custody policies into single-sig outputs when planning migrations. \
+         {BIP362_OUT_OF_BAND_NOTICE}"
     );
     md
 }

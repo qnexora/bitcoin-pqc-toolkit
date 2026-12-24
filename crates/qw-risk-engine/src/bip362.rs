@@ -1,22 +1,26 @@
-//! BIP-362 v0.8.1: Output Public Key Exposure Classification.
+//! BIP-362 (ref `v0.9.0`): Output Public Key Exposure Classification.
 //!
 //! Deterministic taxonomy classifying Bitcoin outputs and addresses by how
 //! their public keys are exposed to a future Cryptographically Relevant
 //! Quantum Computer (CRQC), independent of subjective numeric risk scores.
 //!
-//! Four standard classes:
-//! - `EXPOSED_AT_REST`: public key is permanently visible on-chain (e.g. P2PK
-//!   with a valid secp256k1 point, bare multisig containing at least one valid
-//!   secp256k1 point, P2TR with a valid x-only secp256k1 output key, or any
-//!   reused/previously-spent hash-commitment output).
-//! - `EXPOSED_ON_SPEND`: key/script stays behind a hash commitment at rest and
-//!   is only revealed briefly in the mempool when spent (verified-unspent
-//!   P2PKH, P2SH, P2WPKH, P2WSH; or verified-unspent BIP-360 P2MR).
-//! - `NOT_EXPOSED`: reserved in BIP-362 v0.8.1 (currently an empty class until
-//!   spendable pure-PQ output types are activated).
-//! - `UNDETERMINED`: unrecognized/unspendable script (including `OP_RETURN`),
-//!   off-curve or malformed public keys, or hash-based / P2MR outputs whose
-//!   spend history is missing or unexamined.
+//! Four standard classes (and Appendix A action keys):
+//! - `EXPOSED_AT_REST` (`MIGRATE`): public key is permanently visible on-chain
+//!   (e.g. P2PK with a valid secp256k1 point, bare multisig `0 <= m <= n <= 16`
+//!   with 33/65-byte key slots containing at least one valid secp256k1 point,
+//!   P2TR with a valid x-only secp256k1 output key, or a previously-spent
+//!   P2PKH/P2WPKH output).
+//! - `EXPOSED_ON_SPEND` (`SWEEP_WHEN_SPENDING`): key/script stays behind a hash
+//!   commitment at rest and is only revealed when spent (complete-history
+//!   unspent P2PKH, P2SH, P2WPKH, P2WSH; or unspent P2MR when BIP-360 rules are
+//!   active).
+//! - `NOT_EXPOSED` (`NONE`): reserved until spendable pure-PQ output types are
+//!   activated.
+//! - `UNDETERMINED` (`VERIFY`): unrecognized/unspendable script (including
+//!   `OP_RETURN`), off-curve or malformed public keys, pre-activation `5220{32}`
+//!   (P2MR where BIP-360 consensus rules are not enforced), P2SH/P2WSH/P2MR
+//!   outputs whose spends were not inspected for a key reference, or any hash
+//!   output with incomplete spend history.
 //!
 //! Fail-closed rule: whenever multiple pieces of evidence apply or automated
 //! tooling cannot rule out a worse exposure class, merge toward the higher
@@ -29,7 +33,13 @@ use serde::{Deserialize, Serialize};
 use crate::model::{AddressAnalysis, AddressType};
 
 /// Specification reference tag recorded in structured outputs.
-pub const BIP362_SPEC_REF: &str = "BIP-362 v0.8.1";
+///
+/// BIP-362 draft PR #2294 has no intrinsic draft version number; `ref v0.9.0`
+/// identifies the `duncan0k/pubkey-exposure-classification` reference release.
+pub const BIP362_SPEC_REF: &str = "BIP-362 (ref v0.9.0)";
+
+/// Required BIP-362 out-of-band disclosure notice to display alongside levels.
+pub const BIP362_OUT_OF_BAND_NOTICE: &str = "Note: BIP-362 levels reflect on-chain/supplied data only; a public key disclosed out of band (e.g., via xpub/descriptor leaks) remains exposed regardless of level.";
 
 /// Standard BIP-362 output public-key exposure classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,6 +92,17 @@ impl Bip362ExposureClass {
             Self::Undetermined => "UNDETERMINED",
         }
     }
+
+    /// Recommended Appendix A action key per BIP-362 (ref `v0.9.0`).
+    #[must_use]
+    pub const fn recommended_action_key(self) -> &'static str {
+        match self {
+            Self::ExposedAtRest => "MIGRATE",
+            Self::ExposedOnSpend => "SWEEP_WHEN_SPENDING",
+            Self::NotExposed => "NONE",
+            Self::Undetermined => "VERIFY",
+        }
+    }
 }
 
 impl std::fmt::Display for Bip362ExposureClass {
@@ -116,9 +137,21 @@ fn bip362_result(
     }
 }
 
-/// Classify a [`AddressAnalysis`] record into the BIP-362 taxonomy.
+/// Classify an [`AddressAnalysis`] record into the BIP-362 taxonomy under
+/// current Bitcoin mainnet consensus rules (`bip360_active = false`).
 #[must_use]
 pub fn classify_address_analysis(analysis: &AddressAnalysis) -> Bip362Classification {
+    classify_address_analysis_with_bip360(analysis, false)
+}
+
+/// Classify an [`AddressAnalysis`] record into the BIP-362 taxonomy with an
+/// explicit `bip360_active` flag indicating whether BIP-360 P2MR consensus
+/// rules are enforced at the evaluated block.
+#[must_use]
+pub fn classify_address_analysis_with_bip360(
+    analysis: &AddressAnalysis,
+    bip360_active: bool,
+) -> Bip362Classification {
     match analysis.address_type {
         AddressType::P2pk => bip362_result(
             Bip362ExposureClass::ExposedAtRest,
@@ -133,23 +166,22 @@ pub fn classify_address_analysis(analysis: &AddressAnalysis) -> Bip362Classifica
             ],
             "Move funds to a fresh, never-spent P2WPKH/P2WSH address if eliminating long-exposure risk today; migrate to P2MR once activated.",
         ),
-        AddressType::P2pkh | AddressType::P2sh | AddressType::P2wsh => {
-            classify_hash_address_analysis(analysis)
-        }
-        AddressType::P2mr => classify_p2mr_address_analysis(analysis),
+        AddressType::P2pkh => classify_keyhash_address_analysis(analysis),
+        AddressType::P2sh | AddressType::P2wsh => classify_scripthash_address_analysis(analysis),
+        AddressType::P2mr => classify_p2mr_address_analysis(analysis, bip360_active),
         AddressType::Unknown => bip362_result(
             Bip362ExposureClass::Undetermined,
             vec!["unrecognized address or output format".into()],
-            "Inspect raw scriptPubKey manually before classifying exposure.",
+            "VERIFY: inspect raw scriptPubKey manually before classifying exposure.",
         ),
     }
 }
 
-fn classify_hash_address_analysis(analysis: &AddressAnalysis) -> Bip362Classification {
+fn classify_keyhash_address_analysis(analysis: &AddressAnalysis) -> Bip362Classification {
     if analysis.public_key_exposed || analysis.reuse_count > 0 {
         let mut evidence = Vec::new();
         if analysis.public_key_exposed {
-            evidence.push("prior spend revealed public key/script on-chain".into());
+            evidence.push("prior spend revealed public key on-chain".into());
         }
         if analysis.reuse_count > 0 {
             evidence.push(format!(
@@ -160,47 +192,100 @@ fn classify_hash_address_analysis(analysis: &AddressAnalysis) -> Bip362Classific
         bip362_result(
             Bip362ExposureClass::ExposedAtRest,
             evidence,
-            "Sweep funds to a fresh, never-spent hash-protected address (P2WPKH/P2WSH) and discontinue address reuse.",
+            "Sweep funds to a fresh, never-spent P2WPKH/P2WSH address and discontinue address reuse.",
         )
     } else if !analysis.data_complete {
         bip362_result(
             Bip362ExposureClass::Undetermined,
             vec![
-                "hash-commitment output type, but live on-chain spend history was unavailable (fail-closed)"
+                "key-hash output type, but live on-chain spend history was unavailable (fail-closed)"
                     .into(),
             ],
-            "Verify on-chain spend history via a full node or explorer before assuming key is unexposed.",
+            "VERIFY: check on-chain spend history via a full node or explorer before assuming key is unexposed.",
         )
     } else {
         bip362_result(
             Bip362ExposureClass::ExposedOnSpend,
-            vec![
-                "hash-commitment output with zero observed outgoing spends; key hidden at rest"
-                    .into(),
-            ],
+            vec!["key-hash output with zero observed outgoing spends; key hidden at rest".into()],
             "Keep unspent (no address reuse); key stays hash-protected at rest until spend or future PQC upgrade.",
         )
     }
 }
 
-fn classify_p2mr_address_analysis(analysis: &AddressAnalysis) -> Bip362Classification {
-    if analysis.public_key_exposed || analysis.reuse_count > 0 {
+fn classify_scripthash_address_analysis(analysis: &AddressAnalysis) -> Bip362Classification {
+    if analysis.public_key_exposed {
         bip362_result(
-            Bip362ExposureClass::Undetermined,
+            Bip362ExposureClass::ExposedAtRest,
             vec![
-                "BIP-360 P2MR script has prior spends whose witness scripts were not inspected (fail-closed per BIP-362 v0.8.1 H19)"
+                "revealed script with a confirmed key reference matches this script-hash output"
                     .into(),
             ],
-            "Inspect prior P2MR spend witnesses to verify whether a classical leaf key was revealed.",
+            "Sweep funds to a fresh, never-spent P2WPKH/P2WSH address and discontinue script reuse.",
+        )
+    } else if analysis.reuse_count > 0 {
+        // Per BIP-362 (ref v0.9.0, C55 / C58 / H21): a positive spend count alone
+        // no longer classifies P2SH or P2WSH without inspecting the revealed script
+        // for a key reference.
+        bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![format!(
+                "script-hash output has {} prior spend(s), but revealed redeem/witness scripts were not inspected for a key reference (fail-closed per BIP-362 ref v0.9.0)",
+                analysis.reuse_count
+            )],
+            "VERIFY: inspect the revealed redeemScript/witnessScript from prior spends to determine whether a key reference was exposed.",
         )
     } else if !analysis.data_complete {
         bip362_result(
             Bip362ExposureClass::Undetermined,
             vec![
-                "BIP-360 P2MR output, but live on-chain spend history was unavailable (fail-closed)"
+                "script-hash output type, but complete on-chain spend history was unavailable (fail-closed)"
                     .into(),
             ],
-            "Verify on-chain spend history via a full node or explorer before assuming P2MR leaves remain unexposed.",
+            "VERIFY: check on-chain spend history and any revealed scripts before assuming output is unexposed.",
+        )
+    } else {
+        bip362_result(
+            Bip362ExposureClass::ExposedOnSpend,
+            vec![
+                "script-hash output with complete history and zero matching revealed scripts; hidden at rest"
+                    .into(),
+            ],
+            "Keep unspent (no script reuse); output stays hash-protected at rest until spend or future PQC upgrade.",
+        )
+    }
+}
+
+fn classify_p2mr_address_analysis(
+    analysis: &AddressAnalysis,
+    bip360_active: bool,
+) -> Bip362Classification {
+    if !bip360_active {
+        return bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![
+                "SegWit v2 32-byte witness program (`5220{32}`): BIP-360 P2MR consensus rules are not enforced at the evaluated block (`p2mr_pre_activation` per BIP-362 ref v0.9.0)"
+                    .into(),
+            ],
+            "VERIFY: P2MR consensus rules are not active on Bitcoin mainnet; treat as pre-activation SegWit v2 until BIP-360 activates.",
+        );
+    }
+    if analysis.public_key_exposed || analysis.reuse_count > 0 {
+        bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![
+                "BIP-360 P2MR script has prior spends whose witness leaves were not inspected for a key reference (fail-closed per BIP-362 H19)"
+                    .into(),
+            ],
+            "VERIFY: inspect prior P2MR spend witnesses to verify whether a classical leaf key reference was revealed.",
+        )
+    } else if !analysis.data_complete {
+        bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![
+                "BIP-360 P2MR output, but complete on-chain spend history was unavailable (fail-closed)"
+                    .into(),
+            ],
+            "VERIFY: check on-chain spend history before assuming P2MR leaves remain unexposed.",
         )
     } else {
         bip362_result(
@@ -214,27 +299,43 @@ fn classify_p2mr_address_analysis(analysis: &AddressAnalysis) -> Bip362Classific
     }
 }
 
-/// Classify a raw Bitcoin `scriptPubKey` byte slice per BIP-362 v0.8.1.
+/// Classify a raw Bitcoin `scriptPubKey` byte slice per BIP-362 (ref `v0.9.0`)
+/// under current Bitcoin mainnet consensus rules (`bip360_active = false`).
 ///
 /// `spent_before`:
-/// - `Some(true)` if the same script/address is known to have been spent previously
-/// - `Some(false)` if verified unspent on-chain
-/// - `None` if spend history was not checked (fail-closed → `UNDETERMINED` for
-///   hash-commitment and P2MR scripts)
+/// - `Some(true)` if the exact `scriptPubKey` is known to have a positive
+///   confirmed spend count (classifies `P2PKH`/`P2WPKH` as `EXPOSED_AT_REST`;
+///   for `P2SH`/`P2WSH`/`P2MR`, spend count alone without inspecting revealed
+///   scripts or leaves fails closed to `UNDETERMINED` per ref `v0.9.0`)
+/// - `Some(false)` if complete history verifies zero prior spends and no
+///   matching published key/script
+/// - `None` if spend history was not checked (fail-closed -> `UNDETERMINED`
+///   for hash-commitment and P2MR scripts)
 #[must_use]
 pub fn classify_script_pubkey(
     script_pubkey: &[u8],
     spent_before: Option<bool>,
 ) -> Bip362Classification {
-    // 1. Provably unspendable OP_RETURN (0x6a ...) → UNDETERMINED per BIP-362 v0.8.1 (C45)
+    classify_script_pubkey_with_bip360(script_pubkey, spent_before, false)
+}
+
+/// Classify a raw Bitcoin `scriptPubKey` byte slice per BIP-362 (ref `v0.9.0`)
+/// with an explicit `bip360_active` flag for `SegWit` v2 (`5220{32}`) P2MR rules.
+#[must_use]
+pub fn classify_script_pubkey_with_bip360(
+    script_pubkey: &[u8],
+    spent_before: Option<bool>,
+    bip360_active: bool,
+) -> Bip362Classification {
+    // 1. Provably unspendable OP_RETURN (0x6a ...) -> UNDETERMINED per BIP-362 (C45)
     if script_pubkey.first() == Some(&0x6A) {
         return bip362_result(
             Bip362ExposureClass::Undetermined,
             vec![
-                "OP_RETURN unspendable data output (BIP-362 v0.8.1 classifies non-spendable outputs as UNDETERMINED and reserves NOT_EXPOSED)"
+                "OP_RETURN unspendable data output (BIP-362 classifies non-spendable outputs as UNDETERMINED and reserves NOT_EXPOSED)"
                     .into(),
             ],
-            "No migration action required (provably unspendable OP_RETURN output).",
+            "VERIFY: provably unspendable OP_RETURN output; no migration action required.",
         );
     }
 
@@ -243,7 +344,7 @@ pub fn classify_script_pubkey(
         return classify_p2pk_push(pushed);
     }
 
-    // 3. Bare multisig (OP_m <push_1> ... <push_n> OP_n OP_CHECKMULTISIG)
+    // 3. Bare multisig (OP_m <33B|65B push_1> ... <33B|65B push_n> OP_n OP_CHECKMULTISIG, 0 <= m <= n <= 16)
     if let Some(valid_keys) = count_valid_bare_multisig_keys(script_pubkey) {
         return classify_bare_multisig(valid_keys);
     }
@@ -255,22 +356,22 @@ pub fn classify_script_pubkey(
 
     // 5. P2MR (SegWit v2: OP_2 OP_PUSHBYTES_32 <32B Merkle root>)
     if script_pubkey.len() == 34 && script_pubkey[0] == 0x52 && script_pubkey[1] == 0x20 {
-        return classify_p2mr_script(spent_before);
+        return classify_p2mr_script(spent_before, bip360_active);
     }
 
-    // 6. Hash-commitment outputs: P2PKH, P2SH, P2WPKH, P2WSH
+    // 6. Hash-commitment outputs: P2PKH, P2WPKH, P2SH, P2WSH
     if let Some(kind) = detect_hash_commitment_script(script_pubkey) {
         return classify_hash_commitment_script(kind, spent_before);
     }
 
-    // 7. Anything else → fail-closed UNDETERMINED
+    // 7. Anything else -> fail-closed UNDETERMINED
     bip362_result(
         Bip362ExposureClass::Undetermined,
         vec![format!(
             "non-standard or unrecognized scriptPubKey ({} bytes)",
             script_pubkey.len()
         )],
-        "Audit custom script manually for embedded public keys.",
+        "VERIFY: audit custom script manually for embedded public keys.",
     )
 }
 
@@ -333,7 +434,17 @@ fn classify_p2tr_program(program: &[u8]) -> Bip362Classification {
     }
 }
 
-fn classify_p2mr_script(spent_before: Option<bool>) -> Bip362Classification {
+fn classify_p2mr_script(spent_before: Option<bool>, bip360_active: bool) -> Bip362Classification {
+    if !bip360_active {
+        return bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![
+                "SegWit v2 32-byte witness program (`5220{32}`): BIP-360 P2MR consensus rules are not enforced at the evaluated block (`p2mr_pre_activation` per BIP-362 ref v0.9.0)"
+                    .into(),
+            ],
+            "VERIFY: BIP-360 P2MR is not active on mainnet; treat as pre-activation SegWit v2 until enforced.",
+        );
+    }
     match spent_before {
         Some(false) => bip362_result(
             Bip362ExposureClass::ExposedOnSpend,
@@ -346,10 +457,10 @@ fn classify_p2mr_script(spent_before: Option<bool>) -> Bip362Classification {
         Some(true) => bip362_result(
             Bip362ExposureClass::Undetermined,
             vec![
-                "P2MR (SegWit v2) has prior spends whose witness scripts were not inspected (fail-closed per BIP-362 v0.8.1 H19)"
+                "P2MR (SegWit v2) has prior spends whose witness leaves were not inspected for a key reference (fail-closed per BIP-362 H19)"
                     .into(),
             ],
-            "Inspect prior P2MR spend witnesses to verify whether a classical leaf key was exposed.",
+            "VERIFY: inspect prior P2MR spend witnesses to verify whether a classical leaf key reference was exposed.",
         ),
         None => bip362_result(
             Bip362ExposureClass::Undetermined,
@@ -357,7 +468,7 @@ fn classify_p2mr_script(spent_before: Option<bool>) -> Bip362Classification {
                 "P2MR (SegWit v2) script, but prior spend history was not supplied (fail-closed)"
                     .into(),
             ],
-            "Check spend history on-chain before assuming P2MR leaves remain unexposed.",
+            "VERIFY: check spend history on-chain before assuming P2MR leaves remain unexposed.",
         ),
     }
 }
@@ -366,13 +477,21 @@ fn classify_hash_commitment_script(
     kind: &'static str,
     spent_before: Option<bool>,
 ) -> Bip362Classification {
+    let is_key_hash = matches!(kind, "P2PKH" | "P2WPKH");
     match spent_before {
-        Some(true) => bip362_result(
+        Some(true) if is_key_hash => bip362_result(
             Bip362ExposureClass::ExposedAtRest,
             vec![format!(
                 "{kind} script reused after a prior spend; public key already exposed on-chain"
             )],
             "Sweep funds to a fresh, never-spent P2WPKH/P2WSH output and stop reusing this script.",
+        ),
+        Some(true) => bip362_result(
+            Bip362ExposureClass::Undetermined,
+            vec![format!(
+                "{kind} script has a positive spend count, but revealed redeem/witness scripts were not inspected for a key reference (fail-closed per BIP-362 ref v0.9.0 C55/C58/H21)"
+            )],
+            "VERIFY: inspect prior spend scripts to confirm whether a key reference was revealed before migrating.",
         ),
         Some(false) => bip362_result(
             Bip362ExposureClass::ExposedOnSpend,
@@ -386,7 +505,7 @@ fn classify_hash_commitment_script(
             vec![format!(
                 "{kind} hash-commitment script, but prior spend history was not supplied (fail-closed)"
             )],
-            "Check spend history on-chain to distinguish EXPOSED_ON_SPEND vs EXPOSED_AT_REST.",
+            "VERIFY: check spend history on-chain to distinguish EXPOSED_ON_SPEND vs EXPOSED_AT_REST.",
         ),
     }
 }
@@ -496,20 +615,25 @@ fn extract_p2pk_push(s: &[u8]) -> Option<&[u8]> {
 }
 
 /// If `s` has bare `OP_CHECKMULTISIG` shape `OP_m <push_1> ... <push_n> OP_n OP_CHECKMULTISIG`
-/// with `1 <= m <= n <= 16`, return `Some(valid_secp256k1_key_count)`.
+/// with `0 <= m <= n <= 16` (`1 <= n <= 16`) and every key slot being 33 or 65 bytes
+/// (per BIP-362 `C106` / `C125`), return `Some(valid_secp256k1_key_count)`.
 fn count_valid_bare_multisig_keys(s: &[u8]) -> Option<usize> {
     if s.len() < 4 || s[s.len() - 1] != 0xAE {
         return None;
     }
     let m_op = s[0];
     let n_op = s[s.len() - 2];
-    // OP_1..OP_16 are 0x51..=0x60
-    if !(0x51..=0x60).contains(&m_op) || !(0x51..=0x60).contains(&n_op) {
+    // m may be OP_0 (0x00, C106) or OP_1..OP_16 (0x51..=0x60); n must be OP_1..OP_16
+    let m = match m_op {
+        0x00 => 0usize,
+        0x51..=0x60 => usize::from(m_op - 0x50),
+        _ => return None,
+    };
+    if !(0x51..=0x60).contains(&n_op) {
         return None;
     }
-    let m = usize::from(m_op - 0x50);
     let n = usize::from(n_op - 0x50);
-    if m == 0 || m > n {
+    if m > n {
         return None;
     }
 
@@ -519,6 +643,11 @@ fn count_valid_bare_multisig_keys(s: &[u8]) -> Option<usize> {
     let mut valid_key_count = 0usize;
     while pos < end {
         let (pushed, next) = read_data_push(s, pos, end)?;
+        // Per BIP-362 (C125): every key slot in the bare multisig template must
+        // be 33 or 65 bytes; any other push length means this is not a multisig.
+        if pushed.len() != 33 && pushed.len() != 65 {
+            return None;
+        }
         pos = next;
         slot_count += 1;
         if is_valid_secp256k1_pubkey(pushed) {
@@ -673,19 +802,25 @@ mod tests {
             Bip362ExposureClass::Undetermined
         );
 
-        // P2MR (SegWit v2 / BIP-360): unspent → EXPOSED_ON_SPEND, spent/unknown → UNDETERMINED
+        // P2MR (SegWit v2 / BIP-360):
+        // - Pre-activation (default, bip360_active = false): always UNDETERMINED (S11 / C64)
+        // - Post-activation (bip360_active = true): unspent -> EXPOSED_ON_SPEND, spent/unknown -> UNDETERMINED (H19)
         let mut p2mr_script = vec![0x52, 0x20];
         p2mr_script.extend_from_slice(&[0xBB; 32]);
         assert_eq!(
             classify_script_pubkey(&p2mr_script, Some(false)).class,
-            Bip362ExposureClass::ExposedOnSpend
-        );
-        assert_eq!(
-            classify_script_pubkey(&p2mr_script, Some(true)).class,
             Bip362ExposureClass::Undetermined
         );
         assert_eq!(
-            classify_script_pubkey(&p2mr_script, None).class,
+            classify_script_pubkey_with_bip360(&p2mr_script, Some(false), true).class,
+            Bip362ExposureClass::ExposedOnSpend
+        );
+        assert_eq!(
+            classify_script_pubkey_with_bip360(&p2mr_script, Some(true), true).class,
+            Bip362ExposureClass::Undetermined
+        );
+        assert_eq!(
+            classify_script_pubkey_with_bip360(&p2mr_script, None, true).class,
             Bip362ExposureClass::Undetermined
         );
 
@@ -709,6 +844,77 @@ mod tests {
         assert_eq!(
             classify_script_pubkey(&[0x51, 0x52, 0x93], None).class,
             Bip362ExposureClass::Undetermined
+        );
+    }
+
+    #[test]
+    fn v090_bare_multisig_scripthash_p2mr_and_action_keys() {
+        const GEN_X: [u8; 32] = [
+            0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87,
+            0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B,
+            0x16, 0xF8, 0x17, 0x98,
+        ];
+
+        // Bare multisig C106 (m = 0 with valid key) -> EXPOSED_AT_REST
+        let mut ms_m0 = vec![0x00, 0x21, 0x02];
+        ms_m0.extend_from_slice(&GEN_X);
+        ms_m0.extend_from_slice(&[0x51, 0xAE]);
+        assert_eq!(
+            classify_script_pubkey(&ms_m0, Some(false)).class,
+            Bip362ExposureClass::ExposedAtRest
+        );
+
+        // Bare multisig C125 (32-byte push beside a valid key) -> UNDETERMINED
+        let mut ms_32b = vec![0x51, 0x21, 0x02];
+        ms_32b.extend_from_slice(&GEN_X);
+        ms_32b.push(0x20);
+        ms_32b.extend_from_slice(&[0x11; 32]);
+        ms_32b.extend_from_slice(&[0x52, 0xAE]);
+        assert_eq!(
+            classify_script_pubkey(&ms_32b, Some(false)).class,
+            Bip362ExposureClass::Undetermined
+        );
+
+        // P2SH / P2WSH with spend count alone (C55 / C58 / H21) -> UNDETERMINED
+        let mut legacy_script_hash = vec![0xA9, 0x14];
+        legacy_script_hash.extend_from_slice(&[0x22; 20]);
+        legacy_script_hash.push(0x87);
+        assert_eq!(
+            classify_script_pubkey(&legacy_script_hash, Some(true)).class,
+            Bip362ExposureClass::Undetermined
+        );
+        assert_eq!(
+            classify_script_pubkey(&legacy_script_hash, Some(false)).class,
+            Bip362ExposureClass::ExposedOnSpend
+        );
+
+        let mut witness_script_hash = vec![0x00, 0x20];
+        witness_script_hash.extend_from_slice(&[0x44; 32]);
+        assert_eq!(
+            classify_script_pubkey(&witness_script_hash, Some(true)).class,
+            Bip362ExposureClass::Undetermined
+        );
+        assert_eq!(
+            classify_script_pubkey(&witness_script_hash, Some(false)).class,
+            Bip362ExposureClass::ExposedOnSpend
+        );
+
+        // Appendix A action keys (BIP-362 ref v0.9.0: UNDETERMINED -> VERIFY)
+        assert_eq!(
+            Bip362ExposureClass::ExposedAtRest.recommended_action_key(),
+            "MIGRATE"
+        );
+        assert_eq!(
+            Bip362ExposureClass::ExposedOnSpend.recommended_action_key(),
+            "SWEEP_WHEN_SPENDING"
+        );
+        assert_eq!(
+            Bip362ExposureClass::NotExposed.recommended_action_key(),
+            "NONE"
+        );
+        assert_eq!(
+            Bip362ExposureClass::Undetermined.recommended_action_key(),
+            "VERIFY"
         );
     }
 }
