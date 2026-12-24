@@ -1,7 +1,7 @@
 //! Offline Bitcoin Post-Quantum Toolkit (`qw-btc-cli`).
 //!
 //! Zero-network, zero-private-key-upload command-line toolkit for:
-//! - BIP-362 v0.8.1 output/address exposure classification (`classify`, `audit-file`)
+//! - BIP-362 (ref `v0.9.0`) output/address exposure classification (`classify`, `audit-file`)
 //! - BIP-360 (`v0.12.1` / `v0.13.0`) P2MR address/tree verification (`p2mr`)
 //! - Reproducible NIST PQC signature & Bitcoin migration benchmarks (`benchmark`)
 
@@ -19,9 +19,10 @@ use qw_chain_btc::address::{
 };
 use qw_common::algorithm::Algorithm;
 use qw_common::types::PublicKey;
+use qw_risk_engine::bip362::BIP362_OUT_OF_BAND_NOTICE;
 
 use crate::audit::{
-    classify_single_target, parse_inventory, render_audit_markdown, run_offline_audit,
+    classify_single_target_with_bip360, parse_inventory, render_audit_markdown, run_offline_audit,
 };
 use crate::bench::{render_benchmark_markdown, run_benchmarks};
 use crate::descriptor::{
@@ -37,10 +38,10 @@ use crate::utxo::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362 v0.8.1), BIP-360 v0.13.0 & PQC Benchmark Toolkit
+qw-btc-cli — Offline Bitcoin Post-Quantum Audit (BIP-362 ref v0.9.0), BIP-360 v0.13.0 & PQC Benchmark Toolkit
 
 USAGE:
-  qw-btc-cli classify <address | script:<hex> | descriptor> [--spent | --unspent] [--json]
+  qw-btc-cli classify <address | script:<hex> | descriptor> [--spent | --unspent] [--bip360-active] [--json]
   qw-btc-cli audit-file <csv|txt|listunspent.json|listdescriptors.json|descriptors.txt> [--fee-rates <eco,std,pri>] [--json] [--out <file>]
   qw-btc-cli p2mr check-addr <tb1z... | bc1z...>
   qw-btc-cli p2mr build-tree <33-byte-compressed-secp256k1-pubkey-hex> [--network testnet|mainnet]
@@ -84,11 +85,13 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
     };
 
     let mut spent_before = None;
+    let mut bip360_active = false;
     let mut as_json = false;
     for flag in &args[1..] {
         match flag.as_str() {
             "--spent" => spent_before = Some(true),
             "--unspent" => spent_before = Some(false),
+            "--bip360-active" => bip360_active = true,
             "--json" => as_json = true,
             other => return Err(format!("unknown flag '{other}' for classify")),
         }
@@ -114,6 +117,12 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             writeln!(out, "BIP-362 class: {}", audited.bip362.class).map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "Action key:    {}",
+                audited.bip362.class.recommended_action_key()
+            )
+            .map_err(|e| e.to_string())?;
             writeln!(out, "Spec version:  {}", audited.bip362.spec_version)
                 .map_err(|e| e.to_string())?;
             writeln!(out, "Action today:  {}", audited.bip362.action_today)
@@ -122,11 +131,12 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             for ev in &audited.bip362.evidence {
                 writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
             }
+            writeln!(out, "{BIP362_OUT_OF_BAND_NOTICE}").map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
 
-    let entry = classify_single_target(target, spent_before)?;
+    let entry = classify_single_target_with_bip360(target, spent_before, bip360_active)?;
     if as_json {
         let s = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
         writeln!(out, "{s}").map_err(|e| e.to_string())?;
@@ -134,12 +144,19 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
         writeln!(out, "Target:        {}", entry.target).map_err(|e| e.to_string())?;
         writeln!(out, "Detected type: {}", entry.detected_type).map_err(|e| e.to_string())?;
         writeln!(out, "BIP-362 class: {}", entry.bip362.class).map_err(|e| e.to_string())?;
+        writeln!(
+            out,
+            "Action key:    {}",
+            entry.bip362.class.recommended_action_key()
+        )
+        .map_err(|e| e.to_string())?;
         writeln!(out, "Spec version:  {}", entry.bip362.spec_version).map_err(|e| e.to_string())?;
         writeln!(out, "Action today:  {}", entry.bip362.action_today).map_err(|e| e.to_string())?;
         writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
         for ev in &entry.bip362.evidence {
             writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
         }
+        writeln!(out, "{BIP362_OUT_OF_BAND_NOTICE}").map_err(|e| e.to_string())?;
     }
     Ok(())
 }

@@ -1,10 +1,10 @@
-//! Offline Bitcoin Output Descriptor (BIP-380..386) auditor under BIP-362 v0.8.1.
+//! Offline Bitcoin Output Descriptor (BIP-380..386) auditor under BIP-362 (ref `v0.9.0`).
 //!
 //! Parses watch-only Bitcoin Core `listdescriptors` JSON exports or line-delimited
 //! output descriptor files locally (zero network calls, zero private-key exposure),
 //! validates BIP-380 checksums when present, redacts accidentally supplied private
 //! key material (`xprv`/`tprv`), and classifies each descriptor's output exposure
-//! under fail-closed BIP-362 v0.8.1 rules.
+//! under fail-closed BIP-362 (ref `v0.9.0`) rules.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use qw_risk_engine::bip362::{
-    BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass, classify_script_pubkey,
+    BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
+    classify_script_pubkey,
 };
 
 use crate::audit::classify_single_target;
@@ -219,7 +220,7 @@ pub fn parse_descriptor_lines(input: &str) -> Vec<DescriptorInputRow> {
         .collect()
 }
 
-/// Audit a single output descriptor offline under BIP-362 v0.8.1.
+/// Audit a single output descriptor offline under BIP-362 (ref `v0.9.0`).
 ///
 /// # Errors
 /// Returns an error if a supplied `#checksum` does not match BIP-380 or if
@@ -289,7 +290,7 @@ pub fn audit_descriptors(
 #[must_use]
 pub fn render_descriptor_audit_markdown(report: &DescriptorAuditReport) -> String {
     let mut md = String::new();
-    md.push_str("# Offline Bitcoin Output Descriptor Audit Report (BIP-362 v0.8.1)\n\n");
+    md.push_str("# Offline Bitcoin Output Descriptor Audit Report (BIP-362 ref v0.9.0)\n\n");
     if let Some(wallet) = &report.wallet_name {
         let _ = writeln!(md, "- **Wallet name:** `{wallet}`");
     }
@@ -330,6 +331,7 @@ pub fn render_descriptor_audit_markdown(report: &DescriptorAuditReport) -> Strin
             d.descriptor_kind, ranged, csum, d.bip362.class, short, d.bip362.action_today
         );
     }
+    let _ = writeln!(md, "\n> {BIP362_OUT_OF_BAND_NOTICE}");
     md
 }
 
@@ -542,18 +544,38 @@ fn classify_hash_descriptor(
             evidence: vec![format!(
                 "ranged {kind}(...) hash-commitment descriptor hides keys at rest on fresh addresses, but offline descriptor inspection cannot verify per-address reuse (fail-closed)"
             )],
-            action_today: "Export active UTXOs (`bitcoin-cli listunspent`) and run `qw-btc-cli audit-file` to separate fresh EXPOSED_ON_SPEND outputs from reused EXPOSED_AT_REST outputs.",
+            action_today: "VERIFY: export active UTXOs (`bitcoin-cli listunspent`) and run `qw-btc-cli audit-file` to separate fresh EXPOSED_ON_SPEND outputs from reused EXPOSED_AT_REST outputs.",
         };
     }
 
+    // Per BIP-362 (ref v0.9.0): a positive spend count establishes EXPOSED_AT_REST
+    // for key-hash descriptors (wpkh/pkh) and script-hash descriptors whose inner
+    // script is explicitly known to contain a key reference (sh(wpkh), wsh(multi),
+    // wsh(sortedmulti)). Opaque sh(...)/wsh(...) without an inspected key reference
+    // stays UNDETERMINED.
+    let known_key_reference = unwrap_call(body, "wpkh").is_some()
+        || unwrap_call(body, "pkh").is_some()
+        || unwrap_call(body, "sh").is_some_and(|i| unwrap_call(i, "wpkh").is_some())
+        || unwrap_call(body, "wsh").is_some_and(|i| {
+            unwrap_call(i, "multi").is_some() || unwrap_call(i, "sortedmulti").is_some()
+        });
+
     match spent_before {
-        Some(true) => Bip362Classification {
+        Some(true) if known_key_reference => Bip362Classification {
             class: Bip362ExposureClass::ExposedAtRest,
             spec_version: BIP362_SPEC_REF,
             evidence: vec![format!(
-                "{kind}(...) hash-commitment descriptor marked as previously spent/reused"
+                "{kind}(...) descriptor with key reference marked as previously spent/reused"
             )],
             action_today: "Sweep funds to a fresh, never-spent wpkh/wsh output and stop reusing derived addresses.",
+        },
+        Some(true) => Bip362Classification {
+            class: Bip362ExposureClass::Undetermined,
+            spec_version: BIP362_SPEC_REF,
+            evidence: vec![format!(
+                "opaque {kind}(...) descriptor marked spent without confirming a key reference inside the revealed script (fail-closed per BIP-362 ref v0.9.0)"
+            )],
+            action_today: "VERIFY: inspect the inner redeem/witness script for key references before migrating.",
         },
         Some(false) => Bip362Classification {
             class: Bip362ExposureClass::ExposedOnSpend,
@@ -569,7 +591,7 @@ fn classify_hash_descriptor(
             evidence: vec![format!(
                 "{kind}(...) hash-commitment descriptor without on-chain spend history (fail-closed)"
             )],
-            action_today: "Audit active UTXOs via `listunspent.json` or a full node to verify zero prior spends.",
+            action_today: "VERIFY: audit active UTXOs via `listunspent.json` or a full node to verify zero prior spends.",
         },
     }
 }

@@ -1,4 +1,4 @@
-use qw_risk_engine::bip362::{Bip362ExposureClass, classify_script_pubkey};
+use qw_risk_engine::bip362::{Bip362ExposureClass, classify_script_pubkey_with_bip360};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -13,6 +13,8 @@ struct Bip362Vector {
     description: String,
     script_pubkey_hex: String,
     spent_before: Option<bool>,
+    #[serde(default)]
+    bip360_active: bool,
     expected_class: Bip362ExposureClass,
 }
 
@@ -24,14 +26,14 @@ fn bip362_json_reference_and_adversarial_vectors() {
 
     assert_ne!(file.spec, "");
     assert!(
-        file.vectors.len() >= 20,
+        file.vectors.len() >= 40,
         "expected comprehensive BIP-362 vector coverage"
     );
 
     for v in &file.vectors {
         let script = hex::decode(&v.script_pubkey_hex)
             .unwrap_or_else(|e| panic!("vector '{}' has invalid hex: {e}", v.id));
-        let result = classify_script_pubkey(&script, v.spent_before);
+        let result = classify_script_pubkey_with_bip360(&script, v.spent_before, v.bip360_active);
 
         assert_eq!(
             result.class, v.expected_class,

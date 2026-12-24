@@ -1,5 +1,5 @@
 {
-  "spec": "BIP-362 v0.8.1 — Output Public Key Exposure Classification",
+  "spec": "BIP-362 (ref v0.9.0) — Output Public Key Exposure Classification",
   "vectors": [
     {
       "id": "op_return_empty",
@@ -114,6 +114,27 @@
       "expected_class": "UNDETERMINED"
     },
     {
+      "id": "bare_multisig_m_zero_valid_key",
+      "description": "Bare 0-of-1 multisig (OP_0 <valid key> OP_1 OP_CHECKMULTISIG) satisfies 0 <= m <= n <= 16 and exposes valid key (BIP-362 C106)",
+      "script_pubkey_hex": "00210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
+      "spent_before": false,
+      "expected_class": "EXPOSED_AT_REST"
+    },
+    {
+      "id": "bare_multisig_32b_slot_not_multisig",
+      "description": "Bare multisig template requires every key slot to be 33 or 65 bytes; a 32-byte push beside a valid key is not a multisig (BIP-362 C125)",
+      "script_pubkey_hex": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179820c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "bare_multisig_empty_push_m_not_op0",
+      "description": "Multisig with OP_PUSHDATA1 0x00 instead of OP_0 for m does not match P2MS template (BIP-362 C180)",
+      "script_pubkey_hex": "4c00210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
+      "spent_before": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
       "id": "bare_multisig_m_gt_n_malformed",
       "description": "Adversarial bare multisig with m=3 > n=1 fails closed to UNDETERMINED",
       "script_pubkey_hex": "53210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
@@ -156,17 +177,27 @@
       "expected_class": "UNDETERMINED"
     },
     {
-      "id": "p2mr_bip360_segwit_v2",
-      "description": "Unspent BIP-360 P2MR (SegWit v2) hides key at rest; EXPOSED_ON_SPEND until PQ opcodes activate",
+      "id": "p2mr_pre_activation_unspent_v090",
+      "description": "SegWit v2 32-byte output (5220{32}) where BIP-360 P2MR rules are not enforced fails closed to UNDETERMINED (BIP-362 ref v0.9.0 S11/C64)",
       "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "spent_before": false,
+      "bip360_active": false,
+      "expected_class": "UNDETERMINED"
+    },
+    {
+      "id": "p2mr_bip360_segwit_v2",
+      "description": "Unspent BIP-360 P2MR (SegWit v2) with BIP-360 consensus rules enforced hides key at rest; EXPOSED_ON_SPEND until PQ opcodes activate",
+      "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "spent_before": false,
+      "bip360_active": true,
       "expected_class": "EXPOSED_ON_SPEND"
     },
     {
       "id": "p2mr_reused_unexamined_fail_closed",
-      "description": "P2MR with prior spends whose witnesses were not inspected fails closed to UNDETERMINED (BIP-362 H19)",
+      "description": "P2MR with BIP-360 enforced and prior spends whose witnesses were not inspected fails closed to UNDETERMINED (BIP-362 H19)",
       "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "spent_before": true,
+      "bip360_active": true,
       "expected_class": "UNDETERMINED"
     },
     {
@@ -174,6 +205,7 @@
       "description": "P2MR with unknown spend history fails closed to UNDETERMINED",
       "script_pubkey_hex": "5220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "spent_before": null,
+      "bip360_active": true,
       "expected_class": "UNDETERMINED"
     },
     {
@@ -226,11 +258,25 @@
       "expected_class": "EXPOSED_ON_SPEND"
     },
     {
+      "id": "p2sh_spent_unexamined_v090",
+      "description": "P2SH with positive spend count alone (redeemScript not inspected for a key reference) fails closed to UNDETERMINED per BIP-362 ref v0.9.0 (C55)",
+      "script_pubkey_hex": "a914333333333333333333333333333333333333333387",
+      "spent_before": true,
+      "expected_class": "UNDETERMINED"
+    },
+    {
       "id": "p2wsh_unspent",
       "description": "Unspent P2WSH (SegWit v0 32B) is EXPOSED_ON_SPEND",
       "script_pubkey_hex": "00204444444444444444444444444444444444444444444444444444444444444444",
       "spent_before": false,
       "expected_class": "EXPOSED_ON_SPEND"
+    },
+    {
+      "id": "p2wsh_spent_unexamined_v090",
+      "description": "P2WSH with positive spend count alone (witnessScript not inspected for a key reference) fails closed to UNDETERMINED per BIP-362 ref v0.9.0 (C58/H21)",
+      "script_pubkey_hex": "00204444444444444444444444444444444444444444444444444444444444444444",
+      "spent_before": true,
+      "expected_class": "UNDETERMINED"
     },
     {
       "id": "future_segwit_v3_unknown",

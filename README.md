@@ -4,9 +4,9 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Unsafe Code: Denied](https://img.shields.io/badge/unsafe__code-deny-brightgreen.svg)](Cargo.toml)
 
-Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bitcoin post-quantum readiness**: BIP-362 v0.8.1 output public-key exposure classification (address, raw `scriptPubKey`, `listunspent`, and BIP-380 descriptors), versioned BIP-360 (`v0.12.1` / `v0.13.0`) P2MR script-tree validation, full Legacy + BIP-144 SegWit wire transaction deserialization, NIST FIPS 204/205/206 cryptographic primitives, and reproducible offline Bitcoin block-space benchmarks.
+Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bitcoin post-quantum readiness**: BIP-362 (ref `v0.9.0`) output public-key exposure classification (address, raw `scriptPubKey`, `listunspent`, and BIP-380 descriptors), versioned BIP-360 (`v0.12.1` / `v0.13.0`) P2MR script-tree validation, full Legacy + BIP-144 SegWit wire transaction deserialization, NIST FIPS 204/205/206 cryptographic primitives, and reproducible offline Bitcoin block-space benchmarks.
 
-> **Engineering Honesty Notice:** Bitcoin mainnet does **not** currently activate BIP-360 (P2MR) or post-quantum signature opcodes. This toolkit separates verified offline capabilities (BIP-362 v0.8.1 classification cross-checked against upstream vectors and mainnet block 975,019 samples, BIP-340 Schnorr vectors, canonical Legacy/SegWit tx decoding, NIST PQC benchmarks, and versioned BIP-360 P2MR construction/validation) from draft-specification assumptions. No private keys ever leave your machine.
+> **Engineering Honesty Notice:** Bitcoin mainnet does **not** currently activate BIP-360 (P2MR) or post-quantum signature opcodes. This toolkit separates verified offline capabilities (BIP-362 ref `v0.9.0` classification cross-checked against upstream vectors and mainnet block 975,019 samples, BIP-340 Schnorr vectors, canonical Legacy/SegWit tx decoding, NIST PQC benchmarks, and versioned BIP-360 P2MR construction/validation) from draft-specification assumptions. No private keys ever leave your machine.
 
 ---
 
@@ -15,7 +15,7 @@ Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bi
 | Crate | Purpose |
 | :--- | :--- |
 | `crates/qw-btc-cli` | Zero-network offline CLI (`classify`, `audit-file` for CSV/TXT/`listunspent`/`listdescriptors`, `p2mr`, `benchmark`) with automatic `xprv`/`tprv` redaction |
-| `crates/qw-risk-engine` | BIP-362 v0.8.1 output public-key exposure classifier (`bip362.rs`, with `k256` curve/parity checks and bare multisig parsing), quantum risk scorer, fee-aware migration planner, and Markdown audit reports |
+| `crates/qw-risk-engine` | BIP-362 (ref `v0.9.0`) output public-key exposure classifier (`bip362.rs`, with `k256` curve/parity checks and bare multisig parsing), quantum risk scorer, fee-aware migration planner, and Markdown audit reports |
 | `crates/qw-chain-btc` | Versioned BIP-360 (`v0.12.1` / `v0.13.0`) P2MR script-tree & control-block verification, BIP-341/342 `TapSighash`, BIP-340 Schnorr signing, full Legacy + BIP-144 SegWit wire serialization & deserialization |
 | `crates/qw-crypto` | Crypto-agile runtime registry: ECDSA secp256k1, BIP-340 Schnorr, ML-DSA-44/65/87 (FIPS 204), FN-DSA-512/1024 (FIPS 206 draft), SLH-DSA-SHA2-128s/256s (FIPS 205), Hybrid ECDSA+ML-DSA-65, BIP-39/HD, Argon2id+AES-256-GCM keystores |
 | `crates/qw-wasm` | WebAssembly (`wasm-bindgen`) bindings for `qw-crypto` signing and verification |
@@ -46,7 +46,7 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release -p qw-btc-cli
 ./target/release/qw-btc-cli --version
 
-# 1. Classify a Bitcoin address or raw scriptPubKey per BIP-362 v0.8.1
+# 1. Classify a Bitcoin address or raw scriptPubKey per BIP-362 (ref v0.9.0)
 ./target/release/qw-btc-cli classify bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0
 ./target/release/qw-btc-cli classify script:5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
@@ -83,7 +83,7 @@ Full reproducible report: [docs/pqc-bitcoin-benchmark-2026-12.md](docs/pqc-bitco
 ## Specification Alignment & Security
 
 * **BIP-360 Audit:** [docs/bip360-alignment-audit.md](docs/bip360-alignment-audit.md) (defaults to depth-1 P2MR trees in wallet/CLI construction, while `verify_p2mr_control_block_for_version` supports both Draft `v0.12.1` depth-0 rejection and Draft `v0.13.0` depth `0..=128` execution).
-* **BIP-362 Classification:** Strictly fail-closed per BIP-362 `v0.8.1` (`UNDETERMINED` when spend history for hash-commitment outputs is unavailable, `OP_RETURN`, off-curve keys, or uninspected spent P2MR; never downgrades missing data to `Safe`). Cross-checked against official BIP-362 vectors and `btcmigrationkit` block 975,019 mainnet samples.
+* **BIP-362 Classification:** Strictly fail-closed per BIP-362 (ref `v0.9.0`): `UNDETERMINED` (`VERIFY`) when spend history is unavailable, `OP_RETURN`, off-curve keys, pre-activation `5220{32}` (P2MR), or P2SH/P2WSH/P2MR outputs with uninspected spends; never downgrades missing data to `Safe`. Cross-checked against official BIP-362 reference vectors and `btcmigrationkit` block 975,019 mainnet samples.
 * **Memory Safety:** `#![deny(unsafe_code)]` workspace-wide; all secret keys implement `ZeroizeOnDrop` without `Debug` or `Clone`.
 * **Security Policy:** See [SECURITY.md](SECURITY.md).
 

@@ -12,10 +12,10 @@ use serde::Serialize;
 
 use qw_risk_engine::analyzer::detect_address_type;
 use qw_risk_engine::bip362::{
-    BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass, classify_address_analysis,
-    classify_script_pubkey,
+    BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
+    classify_address_analysis_with_bip360, classify_script_pubkey_with_bip360,
 };
-use qw_risk_engine::model::AddressAnalysis;
+use qw_risk_engine::model::{AddressAnalysis, AddressType};
 
 /// Representative virtual size (vB) of a 1-in-1-out transitional consolidation
 /// spend to a fresh, never-spent P2WPKH output.
@@ -102,13 +102,27 @@ pub fn parse_inventory(input: &str) -> Vec<AuditInputRow> {
     rows
 }
 
-/// Classify a single address or raw `script:<hex>` target offline.
+/// Classify a single address or raw `script:<hex>` target offline under
+/// current Bitcoin mainnet rules (`bip360_active = false`).
 ///
 /// # Errors
 /// Returns an error if a `script:` target contains invalid hex bytes.
 pub fn classify_single_target(
     target: &str,
     spent_before: Option<bool>,
+) -> Result<AuditEntry, String> {
+    classify_single_target_with_bip360(target, spent_before, false)
+}
+
+/// Classify a single address or raw `script:<hex>` target offline with an
+/// explicit `bip360_active` consensus flag for `SegWit` v2 (`5220{32}`) outputs.
+///
+/// # Errors
+/// Returns an error if a `script:` target contains invalid hex bytes.
+pub fn classify_single_target_with_bip360(
+    target: &str,
+    spent_before: Option<bool>,
+    bip360_active: bool,
 ) -> Result<AuditEntry, String> {
     if let Some(hex_str) = target
         .strip_prefix("script:")
@@ -117,7 +131,7 @@ pub fn classify_single_target(
         let cleaned = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
         let bytes = hex::decode(cleaned)
             .map_err(|e| format!("invalid scriptPubKey hex '{target}': {e}"))?;
-        let bip362 = classify_script_pubkey(&bytes, spent_before);
+        let bip362 = classify_script_pubkey_with_bip360(&bytes, spent_before, bip360_active);
         return Ok(AuditEntry {
             target: target.to_string(),
             detected_type: format!("RawScript({}B)", bytes.len()),
@@ -127,8 +141,10 @@ pub fn classify_single_target(
 
     let address_type = detect_address_type(target);
     let data_complete = spent_before.is_some();
-    let public_key_exposed =
-        address_type.exposes_pubkey_at_creation() || spent_before == Some(true);
+    // Per BIP-362 (ref v0.9.0): a positive spend count alone establishes key
+    // exposure for P2PKH/P2WPKH only, not for P2SH/P2WSH/P2MR.
+    let public_key_exposed = address_type.exposes_pubkey_at_creation()
+        || (address_type == AddressType::P2pkh && spent_before == Some(true));
     let analysis = AddressAnalysis {
         address: target.to_string(),
         address_type,
@@ -141,7 +157,7 @@ pub fn classify_single_target(
         has_locked_defi_funds: false,
         data_complete,
     };
-    let bip362 = classify_address_analysis(&analysis);
+    let bip362 = classify_address_analysis_with_bip360(&analysis, bip360_active);
     Ok(AuditEntry {
         target: target.to_string(),
         detected_type: format!("{address_type:?}"),
@@ -287,7 +303,8 @@ pub fn render_audit_markdown(report: &OfflineAuditReport) -> String {
         md,
         "> **Honest boundary:** Offline classification only inspects address/script format \
          and caller-supplied spend flags. Hash-commitment outputs without a spend flag are \
-         reported fail-closed as `UNDETERMINED`. BIP-360 / BIP-362 are draft proposals."
+         reported fail-closed as `UNDETERMINED`. BIP-360 / BIP-362 are draft proposals. \
+         {BIP362_OUT_OF_BAND_NOTICE}"
     );
     md
 }
