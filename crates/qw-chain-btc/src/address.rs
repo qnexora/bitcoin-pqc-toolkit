@@ -164,22 +164,8 @@ pub fn p2mr_xonly_key(public_key: &PublicKey) -> Result<[u8; 32], ChainError> {
         }
     };
 
-    if compressed.len() != COMPRESSED_SEC1_LEN {
-        return Err(ChainError::Address(format!(
-            "expected {COMPRESSED_SEC1_LEN}-byte compressed secp256k1 public key, got {}",
-            compressed.len()
-        )));
-    }
-    if compressed[0] != 0x02 && compressed[0] != 0x03 {
-        return Err(ChainError::Address(format!(
-            "invalid compressed secp256k1 public key prefix: {:#04x}",
-            compressed[0]
-        )));
-    }
-
-    let mut xonly = [0u8; 32];
-    xonly.copy_from_slice(&compressed[1..]);
-    Ok(xonly)
+    qw_crypto::schnorr::validate_compressed_secp256k1_pubkey(compressed)
+        .map_err(|e| ChainError::Address(e.to_string()))
 }
 
 /// Build the BIP-360 spec-form P2MR leaf script:
@@ -351,6 +337,12 @@ pub fn build_p2mr_witness(
                 .into(),
         ));
     }
+    if merkle_proof.path.len() > MAX_MERKLE_TREE_DEPTH {
+        return Err(ChainError::Address(format!(
+            "P2MR Merkle proof depth {} exceeds maximum {MAX_MERKLE_TREE_DEPTH}",
+            merkle_proof.path.len()
+        )));
+    }
 
     let xonly = p2mr_xonly_key(public_key)?;
     let script = build_checksig_leaf_script(&xonly);
@@ -521,21 +513,24 @@ mod tests {
     use qw_common::algorithm::Algorithm;
 
     fn test_pubkey() -> PublicKey {
-        // Compressed SEC1 secp256k1 key: 0x02 prefix + 32-byte x coordinate.
-        let mut bytes = vec![0x02];
-        bytes.extend_from_slice(&[0x42; 32]);
+        // Valid on-curve compressed secp256k1 point (1 * G).
         PublicKey {
             algorithm: Algorithm::EcdsaSecp256k1,
-            bytes,
+            bytes: hex::decode(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
         }
     }
 
     fn test_pubkey_different() -> PublicKey {
-        let mut bytes = vec![0x03];
-        bytes.extend_from_slice(&[0x99; 32]);
+        // Valid on-curve compressed secp256k1 point (2 * G).
         PublicKey {
             algorithm: Algorithm::EcdsaSecp256k1,
-            bytes,
+            bytes: hex::decode(
+                "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            )
+            .unwrap(),
         }
     }
 
@@ -792,6 +787,30 @@ mod tests {
                 0x41, 0x29, 0xb4, 0xed,
             ]
         );
+    }
+
+    #[test]
+    fn off_curve_secp256k1_pubkey_is_rejected_for_p2mr() {
+        let mut off_curve = vec![0x02];
+        off_curve.extend_from_slice(&[0xFF; 32]);
+        let pk = PublicKey {
+            algorithm: Algorithm::EcdsaSecp256k1,
+            bytes: off_curve,
+        };
+        assert!(p2mr_xonly_key(&pk).is_err());
+        assert!(default_p2mr_tree(&pk).is_err());
+        assert!(generate_p2mr_address(&pk, "tb").is_err());
+    }
+
+    #[test]
+    fn witness_rejects_merkle_depth_above_128() {
+        let pk = test_pubkey();
+        let too_deep = MerkleProof {
+            leaf_hash: p2mr_leaf_hash(&pk).unwrap(),
+            path: vec![[0xAA; 32]; MAX_MERKLE_TREE_DEPTH + 1],
+        };
+        let err = build_p2mr_witness(&[0xCC; 64], &pk, &too_deep).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
     }
 
     #[test]

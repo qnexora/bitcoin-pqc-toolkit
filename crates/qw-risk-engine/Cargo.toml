@@ -11,6 +11,7 @@ qw-common = { workspace = true }
 bech32 = { workspace = true }
 hex = { workspace = true }
 k256 = { workspace = true }
+ripemd = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

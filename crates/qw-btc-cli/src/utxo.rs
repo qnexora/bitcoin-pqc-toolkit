@@ -11,17 +11,19 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use qw_chain_btc::rpc::{parse_btc_value_to_sats, parse_raw_json_btc_to_sats};
+use qw_risk_engine::analyzer::address_to_script_pubkey;
 use qw_risk_engine::bip362::{
     BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
-    classify_script_pubkey,
+    classify_script_pubkey, exposed_pubkey_hash160s_from_script, extract_keyhash_from_script,
 };
 
 use crate::audit::{
     BIP360_SCHNORR_P2MR_VBYTES, SweepCostEstimate, TRANSITIONAL_P2WPKH_SWEEP_VBYTES,
 };
+use crate::descriptor::redact_private_keys;
 
 const SATS_PER_BTC_U64: u64 = 100_000_000;
-const MAX_BTC_SUPPLY_SATS: u64 = 2_100_000_000_000_000;
 
 /// Raw entry matching Bitcoin Core's `listunspent` JSON output schema.
 #[derive(Debug, Clone, Deserialize)]
@@ -89,96 +91,111 @@ pub fn looks_like_listunspent_json(input: &str) -> bool {
     input.trim_start().starts_with('[')
 }
 
-/// Parse a Bitcoin Core `listunspent` JSON array.
+/// Parse a Bitcoin Core `listunspent` JSON array while preserving exact raw
+/// JSON number text for `amount` (avoiding `f64` rounding on extreme precision
+/// inputs such as `1.00000000000000001` or `1e-400`).
 ///
 /// # Errors
 /// Returns an error if the JSON is malformed or contains invalid entries.
 pub fn parse_listunspent_json(input: &str) -> Result<Vec<CoreListUnspentEntry>, String> {
-    let entries: Vec<CoreListUnspentEntry> = serde_json::from_str(input)
-        .map_err(|e| format!("failed to parse Bitcoin Core listunspent JSON: {e}"))?;
-    if entries.is_empty() {
+    #[derive(Deserialize)]
+    struct WireEntry {
+        txid: String,
+        vout: u32,
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(rename = "scriptPubKey")]
+        script_pubkey: String,
+        amount: Box<serde_json::value::RawValue>,
+        #[serde(default)]
+        confirmations: Option<u64>,
+        #[serde(default)]
+        reused: Option<bool>,
+        #[serde(default)]
+        desc: Option<String>,
+    }
+
+    let wire: Vec<WireEntry> = serde_json::from_str(input).map_err(|e| {
+        redact_private_keys(&format!(
+            "failed to parse Bitcoin Core listunspent JSON: {e}"
+        ))
+    })?;
+    if wire.is_empty() {
         return Err("listunspent JSON array is empty".into());
+    }
+
+    let mut entries = Vec::with_capacity(wire.len());
+    for w in wire {
+        let raw_amount = w.amount.get().trim();
+        let amount = if raw_amount.starts_with('"') {
+            let s: String = serde_json::from_str(raw_amount)
+                .map_err(|_| "invalid BTC amount string in listunspent JSON".to_string())?;
+            serde_json::Value::String(s)
+        } else if raw_amount.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+            // Preserve exact decimal/scientific text so parse_btc_decimal_to_sats
+            // sees every digit without intermediate f64 loss.
+            serde_json::Value::String(raw_amount.to_string())
+        } else {
+            serde_json::from_str(raw_amount).unwrap_or(serde_json::Value::Null)
+        };
+        entries.push(CoreListUnspentEntry {
+            txid: w.txid,
+            vout: w.vout,
+            address: w.address,
+            script_pubkey: w.script_pubkey,
+            amount,
+            confirmations: w.confirmations,
+            reused: w.reused,
+            desc: w.desc,
+        });
     }
     Ok(entries)
 }
 
-/// Parse a JSON BTC amount (number or string) using exact fixed-point base-10
-/// arithmetic with at most 8 fractional digits (rejecting sub-satoshi values,
-/// scientific notation, negatives, and values exceeding 21M BTC).
+/// Parse a JSON BTC amount (number or string) using the shared exact
+/// base-10 integer parser (accepting small JSON scientific notation such as
+/// `1e-8` / `5.46e-6` while rejecting negatives, sub-satoshis, and > 21M BTC).
 fn parse_btc_amount_to_sats(val: &serde_json::Value, outpoint: &str) -> Result<u64, String> {
-    let raw = match val {
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => s.trim().to_string(),
-        other => {
-            return Err(format!(
-                "invalid BTC amount type '{other}' for {outpoint}: expected decimal number or string"
-            ));
-        }
-    };
-    parse_btc_decimal_str(&raw, outpoint)
+    let safe_outpoint = redact_private_keys(outpoint);
+    match val {
+        serde_json::Value::String(s) => parse_raw_json_btc_to_sats(
+            &serde_json::to_string(s).unwrap_or_default(),
+            &safe_outpoint,
+        ),
+        _ => parse_btc_value_to_sats(val, &safe_outpoint),
+    }
+    .map_err(|e| redact_private_keys(&e))
 }
 
-fn parse_btc_decimal_str(raw: &str, outpoint: &str) -> Result<u64, String> {
-    if raw.is_empty() || raw.starts_with('-') || raw.contains(['e', 'E', '+']) {
+/// Verify that an optional `address` field decodes to the exact `scriptPubKey`
+/// bytes supplied in the same `listunspent` entry.
+fn verify_address_matches_script_pubkey(
+    address: &str,
+    spk_bytes: &[u8],
+    outpoint: &str,
+) -> Result<(), String> {
+    let safe_addr = redact_private_keys(address);
+    let safe_outpoint = redact_private_keys(outpoint);
+    let Some(expected_spk) = address_to_script_pubkey(address) else {
         return Err(format!(
-            "invalid BTC amount '{raw}' for {outpoint}: expected non-negative fixed-point decimal"
+            "invalid or unrecognized address '{safe_addr}' for {safe_outpoint}"
         ));
-    }
-
-    let (whole_str, frac_str) = match raw.split_once('.') {
-        Some((w, f)) => {
-            if f.contains('.') {
-                return Err(format!("malformed BTC amount '{raw}' for {outpoint}"));
-            }
-            (w, f)
-        }
-        None => (raw, ""),
     };
-
-    if whole_str.is_empty()
-        || !whole_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("malformed BTC amount '{raw}' for {outpoint}"));
-    }
-
-    if frac_str.len() > 8 {
+    if expected_spk != spk_bytes {
         return Err(format!(
-            "sub-satoshi precision in BTC amount '{raw}' for {outpoint}: at most 8 decimal places allowed"
+            "address/scriptPubKey mismatch for {safe_outpoint}: address '{safe_addr}' decodes to '{}', but entry specifies '{}'",
+            hex::encode(expected_spk),
+            hex::encode(spk_bytes)
         ));
     }
-
-    let whole: u64 = whole_str
-        .parse()
-        .map_err(|_| format!("BTC amount '{raw}' overflows u64 for {outpoint}"))?;
-
-    let mut frac_sats: u64 = 0;
-    if !frac_str.is_empty() {
-        let mut padded = [b'0'; 8];
-        padded[..frac_str.len()].copy_from_slice(frac_str.as_bytes());
-        let padded_str = std::str::from_utf8(&padded).map_err(|e| e.to_string())?;
-        frac_sats = padded_str
-            .parse()
-            .map_err(|_| format!("invalid fractional BTC amount '{raw}' for {outpoint}"))?;
-    }
-
-    let sats = whole
-        .checked_mul(SATS_PER_BTC_U64)
-        .and_then(|v| v.checked_add(frac_sats))
-        .ok_or_else(|| format!("satoshi overflow for BTC amount '{raw}' ({outpoint})"))?;
-
-    if sats > MAX_BTC_SUPPLY_SATS {
-        return Err(format!(
-            "amount '{raw}' BTC exceeds maximum Bitcoin supply for {outpoint}"
-        ));
-    }
-    Ok(sats)
+    Ok(())
 }
 
 fn validate_txid(txid: &str) -> Result<(), String> {
     if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "invalid txid '{txid}': expected 64 hexadecimal characters"
+            "invalid txid '{}': expected 64 hexadecimal characters",
+            redact_private_keys(txid)
         ));
     }
     Ok(())
@@ -215,6 +232,7 @@ pub fn audit_listunspent(
     let mut parsed = Vec::with_capacity(entries.len());
     let mut seen_outpoints: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut script_evidence: BTreeMap<String, ScriptEvidence> = BTreeMap::new();
+    let mut batch_exposed_hashes: HashSet<[u8; 20]> = HashSet::new();
 
     for entry in entries {
         validate_txid(&entry.txid)?;
@@ -232,8 +250,17 @@ pub fn audit_listunspent(
             .strip_prefix("0x")
             .unwrap_or(entry.script_pubkey.trim())
             .to_ascii_lowercase();
-        let spk_bytes = hex::decode(&spk_clean)
-            .map_err(|e| format!("invalid scriptPubKey hex for {outpoint}: {e}"))?;
+        let spk_bytes = hex::decode(&spk_clean).map_err(|e| {
+            format!(
+                "invalid scriptPubKey hex for {}: {e}",
+                redact_private_keys(&outpoint)
+            )
+        })?;
+        if let Some(addr) = entry.address.as_deref() {
+            verify_address_matches_script_pubkey(addr, &spk_bytes, &outpoint)?;
+        }
+
+        batch_exposed_hashes.extend(exposed_pubkey_hash160s_from_script(&spk_bytes));
 
         let ev = script_evidence.entry(spk_clean.clone()).or_default();
         if entry.reused == Some(true) {
@@ -253,12 +280,13 @@ pub fn audit_listunspent(
         });
     }
 
-    build_report_from_parsed(parsed, &script_evidence, fee_rates)
+    build_report_from_parsed(parsed, &script_evidence, &batch_exposed_hashes, fee_rates)
 }
 
 fn build_report_from_parsed(
     parsed: Vec<ParsedEntry>,
     script_evidence: &BTreeMap<String, ScriptEvidence>,
+    batch_exposed_hashes: &HashSet<[u8; 20]>,
     fee_rates: [u64; 3],
 ) -> Result<UtxoAuditReport, String> {
     let mut utxos = Vec::with_capacity(parsed.len());
@@ -272,18 +300,31 @@ fn build_report_from_parsed(
 
     for item in parsed {
         let ev = script_evidence.get(&item.spk_clean).copied_or_default_ref();
+        let cross_script_exposed = extract_keyhash_from_script(&item.spk_bytes)
+            .is_some_and(|kh| batch_exposed_hashes.contains(&kh));
         // Per BIP-362 (ref v0.9.0):
         // - Positive `reused: true` on ANY UTXO sharing this script establishes a
         //   confirmed script spend across every sibling UTXO (keeping totals consistent;
         //   P2PKH/P2WPKH upgrade to EXPOSED_AT_REST while P2SH/P2WSH/P2MR stay
         //   UNDETERMINED until revealed scripts/leaves are inspected).
+        // - A matching raw secp256k1 public key in another confirmed output in the
+        //   same batch (e.g., P2PK + P2PKH sharing the same key) also establishes
+        //   cross-script EXPOSED_AT_REST.
         // - Wallet-local `reused: false` cannot prove absence of cross-script key
-        //   publication (e.g., key exposed earlier in P2PK) or unindexed history, so
-        //   it fails closed to `None` (UNDETERMINED) for hash-commitment scripts.
-        let effective_spent = if ev.0 { Some(true) } else { None };
+        //   publication or unindexed history, so it fails closed to `None` (UNDETERMINED).
+        let effective_spent = if ev.0 || cross_script_exposed {
+            Some(true)
+        } else {
+            None
+        };
         let mut bip362 = classify_script_pubkey(&item.spk_bytes, effective_spent);
 
-        if ev.0 && ev.1 {
+        if cross_script_exposed {
+            bip362.evidence.push(
+                "cross-script key exposure: matching raw secp256k1 public key appears in another UTXO in this batch (BIP-362 ref v0.9.0)"
+                    .into(),
+            );
+        } else if ev.0 && ev.1 {
             bip362.evidence.push(
                 "conflicting wallet `reused` flags across UTXOs sharing this scriptPubKey; \
                  upgraded all siblings fail-closed using positive reuse evidence"

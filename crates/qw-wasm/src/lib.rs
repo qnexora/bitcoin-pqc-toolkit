@@ -121,17 +121,27 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn hex_decode(hex: &str) -> Result<Vec<u8>, JsError> {
-    if hex.len() % 2 != 0 {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
         return Err(JsError::new("odd-length hex string"));
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|e| JsError::new(&format!("invalid hex: {e}")))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| JsError::new("invalid hex character"))?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| JsError::new("invalid hex character"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 // Native (non-WASM) tests

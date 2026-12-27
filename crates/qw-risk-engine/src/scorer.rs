@@ -1,3 +1,4 @@
+use crate::bip362::Bip362ExposureClass;
 use crate::model::{
     AddressAnalysis, AddressType, RiskLevel, RiskReport, ScoreDimensions, ScoringWeights,
 };
@@ -37,27 +38,50 @@ impl RiskScorer {
         }
     }
 
-    /// Compute a full risk report from an address analysis.
+    /// Compute a full risk report from an address analysis under current
+    /// Bitcoin mainnet rules (`bip360_active = false`).
     #[must_use]
     pub fn score(&self, analysis: &AddressAnalysis) -> RiskReport {
-        // Types that embed/publish an ECC key on creation (P2PK, P2TR, EIP-7702)
-        // are exposed regardless of whether an upstream analyzer confirmed spends.
-        let effective_exposed =
-            analysis.public_key_exposed || analysis.address_type.exposes_pubkey_at_creation();
+        self.score_with_bip360(analysis, false)
+    }
+
+    /// Compute a full risk report with an explicit `bip360_active` consensus
+    /// flag for `SegWit` v2 P2MR outputs.
+    ///
+    /// Guarantees internal consistency between `bip362_class`, `level`, and
+    /// `recommendations`:
+    /// - If `bip362_class == EXPOSED_AT_REST`, the address is always scored as
+    ///   exposed (never `Safe` with "key hidden" messaging).
+    /// - If `!data_complete` or `bip362_class == UNDETERMINED` (including
+    ///   pre-activation P2MR) and not already known exposed, `level` is
+    ///   `RiskLevel::Unknown` (never downgraded to `Safe`).
+    #[must_use]
+    pub fn score_with_bip360(&self, analysis: &AddressAnalysis, bip360_active: bool) -> RiskReport {
+        let bip362_class =
+            crate::bip362::classify_address_analysis_with_bip360(analysis, bip360_active).class;
+        // Types that embed/publish an ECC key on creation (P2PK, P2TR) or any
+        // address whose BIP-362 class is EXPOSED_AT_REST must be scored as exposed.
+        let effective_exposed = analysis.public_key_exposed
+            || analysis.address_type.exposes_pubkey_at_creation()
+            || bip362_class == Bip362ExposureClass::ExposedAtRest;
         let dims = self.compute_dimensions(analysis, effective_exposed);
         let composite = self.compute_composite(&dims);
-        let level = if !analysis.data_complete
-            && !effective_exposed
-            && analysis.address_type != AddressType::P2mr
+        let level = if !effective_exposed
+            && (!analysis.data_complete || bip362_class == Bip362ExposureClass::Undetermined)
         {
-            // Missing on-chain history must NEVER be downgraded to Safe/Low when
-            // spending activity (and thus key exposure) is unobserved.
+            // Missing on-chain history or unactivated/unverified protocol status
+            // must NEVER be downgraded to Safe/Low.
             RiskLevel::Unknown
         } else {
             RiskLevel::from_score(composite)
         };
-        let bip362_class = crate::bip362::classify_address_analysis(analysis).class;
-        let recommendations = self.generate_recommendations(analysis, &dims, effective_exposed);
+        let recommendations = self.generate_recommendations(
+            analysis,
+            &dims,
+            effective_exposed,
+            bip362_class,
+            bip360_active,
+        );
 
         RiskReport {
             address: analysis.address.clone(),
@@ -102,6 +126,8 @@ impl RiskScorer {
         analysis: &AddressAnalysis,
         dims: &ScoreDimensions,
         effective_exposed: bool,
+        bip362_class: Bip362ExposureClass,
+        bip360_active: bool,
     ) -> Vec<String> {
         let mut recs = Vec::new();
 
@@ -110,6 +136,24 @@ impl RiskScorer {
                 "INCOMPLETE DATA: Live on-chain transaction history and balance were unavailable \
                  (address-format-only fallback). Unobserved spends or address reuse \
                  cannot be ruled out — do NOT treat a low numeric score as confirmation of safety."
+                    .into(),
+            );
+        }
+
+        if analysis.address_type == AddressType::P2mr && !bip360_active {
+            recs.push(
+                "UNACTIVATED PROTOCOL: BIP-360 P2MR (SegWit v2) is not activated on Bitcoin \
+                 mainnet yet (anyone-can-spend under current consensus). Do NOT send real funds \
+                 or treat pre-activation P2MR outputs as Safe."
+                    .into(),
+            );
+        } else if !effective_exposed
+            && analysis.data_complete
+            && bip362_class == Bip362ExposureClass::Undetermined
+        {
+            recs.push(
+                "VERIFY: BIP-362 exposure class is UNDETERMINED — inspect revealed scripts or \
+                 full-chain history before assuming this output is safe."
                     .into(),
             );
         }
@@ -363,13 +407,57 @@ mod tests {
     #[test]
     fn safe_address_scores_near_zero() {
         let scorer = RiskScorer::with_defaults();
-        let report = scorer.score(&safe_address());
+        // Pre-activation P2MR on today's mainnet must be Unknown (not Safe).
+        let pre = scorer.score(&safe_address());
+        assert_eq!(pre.level, RiskLevel::Unknown);
+        assert_eq!(pre.bip362_class, Bip362ExposureClass::Undetermined);
         assert!(
-            report.score <= 10,
-            "safe address score should be ≤10, got {}",
-            report.score
+            pre.recommendations
+                .iter()
+                .any(|r| r.contains("UNACTIVATED PROTOCOL"))
         );
-        assert_eq!(report.level, RiskLevel::Safe);
+
+        // Post-activation P2MR with complete history scores near zero and is Safe.
+        let active = scorer.score_with_bip360(&safe_address(), true);
+        assert!(
+            active.score <= 10,
+            "activated safe P2MR score should be ≤10, got {}",
+            active.score
+        );
+        assert_eq!(active.level, RiskLevel::Safe);
+        assert_eq!(active.bip362_class, Bip362ExposureClass::ExposedOnSpend);
+    }
+
+    #[test]
+    fn p2pkh_with_reuse_count_never_contradicts_bip362_as_safe() {
+        let scorer = RiskScorer::with_defaults();
+        let analysis = AddressAnalysis {
+            address: "1ReusedP2PKH".into(),
+            address_type: AddressType::P2pkh,
+            public_key_exposed: false,
+            reuse_count: 1,
+            balance_sats: 100_000,
+            dormancy_days: 0,
+            tx_count: 2,
+            defi_interaction_count: 0,
+            has_locked_defi_funds: false,
+            data_complete: true,
+        };
+        let report = scorer.score(&analysis);
+        assert_eq!(report.bip362_class, Bip362ExposureClass::ExposedAtRest);
+        assert_ne!(report.level, RiskLevel::Safe);
+        assert!(
+            report
+                .recommendations
+                .iter()
+                .any(|r| r.contains("PUBLIC KEY EXPOSED"))
+        );
+        assert!(
+            !report
+                .recommendations
+                .iter()
+                .any(|r| r.contains("stays hidden"))
+        );
     }
 
     // ── Critical address scores near 100 ────────────────────────────
@@ -427,27 +515,28 @@ mod tests {
     #[test]
     fn score_boundary_safe_to_low() {
         let scorer = RiskScorer::with_defaults();
-        // Unspent hash-commitment P2PKH address with live data → Safe range.
+        // Unspent hash-commitment P2PKH address with live data (zero spends) → Safe range.
         let analysis = AddressAnalysis {
             address: "boundary_test".into(),
             address_type: AddressType::P2pkh,
             public_key_exposed: false,
-            reuse_count: 1,
+            reuse_count: 0,
             balance_sats: 100_000,
             dormancy_days: 0,
-            tx_count: 2,
+            tx_count: 1,
             defi_interaction_count: 0,
             has_locked_defi_funds: false,
             data_complete: true,
         };
         let report = scorer.score(&analysis);
-        // type=30*0.2=6, reuse=10*0.2=2, value=10*0.15=1.5 → ~10
+        // type=30*0.2=6, reuse=0, value=10*0.15=1.5 → ~8
         assert!(
             report.score <= 20,
             "unspent hash-commitment P2PKH should be Safe range, got {}",
             report.score
         );
         assert_eq!(report.level, RiskLevel::Safe);
+        assert_eq!(report.bip362_class, Bip362ExposureClass::ExposedOnSpend);
     }
 
     #[test]
@@ -485,30 +574,42 @@ mod tests {
     #[test]
     fn incomplete_hash_address_is_unknown_not_safe() {
         let scorer = RiskScorer::with_defaults();
-        let analysis = AddressAnalysis {
-            address: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
-            address_type: AddressType::P2pkh,
-            public_key_exposed: false,
-            reuse_count: 0,
-            balance_sats: 0,
-            dormancy_days: 0,
-            tx_count: 0,
-            defi_interaction_count: 0,
-            has_locked_defi_funds: false,
-            data_complete: false,
-        };
-        let report = scorer.score(&analysis);
-        assert_eq!(
-            report.level,
-            RiskLevel::Unknown,
-            "missing on-chain data for hash-commitment address must be Unknown, never Safe"
-        );
-        assert!(
-            report
-                .recommendations
-                .iter()
-                .any(|r| r.contains("INCOMPLETE DATA"))
-        );
+        for addr_type in [
+            AddressType::P2pkh,
+            AddressType::P2sh,
+            AddressType::P2wsh,
+            AddressType::P2mr,
+        ] {
+            let analysis = AddressAnalysis {
+                address: format!("incomplete_{addr_type:?}"),
+                address_type: addr_type,
+                public_key_exposed: false,
+                reuse_count: 0,
+                balance_sats: 10_000,
+                dormancy_days: 0,
+                tx_count: 0,
+                defi_interaction_count: 0,
+                has_locked_defi_funds: false,
+                data_complete: false,
+            };
+            let report = scorer.score(&analysis);
+            assert_eq!(
+                report.level,
+                RiskLevel::Unknown,
+                "missing on-chain data for {addr_type:?} must be Unknown, never Safe"
+            );
+            assert_eq!(
+                report.bip362_class,
+                crate::bip362::Bip362ExposureClass::Undetermined
+            );
+            assert!(
+                report
+                    .recommendations
+                    .iter()
+                    .any(|r| r.contains("INCOMPLETE DATA")),
+                "{addr_type:?} must include INCOMPLETE DATA verification recommendation"
+            );
+        }
     }
 
     // ── Recommendations coverage ────────────────────────────────────
@@ -554,13 +655,13 @@ mod tests {
     #[test]
     fn safe_address_gets_no_action_recommendation() {
         let scorer = RiskScorer::with_defaults();
-        let report = scorer.score(&safe_address());
+        let report = scorer.score_with_bip360(&safe_address(), true);
         assert!(
             report
                 .recommendations
                 .iter()
                 .any(|r| r.contains("No immediate action")),
-            "safe address should get 'no action' recommendation"
+            "activated safe P2MR address should get 'no action' recommendation"
         );
     }
 

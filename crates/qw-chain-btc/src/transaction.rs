@@ -1,10 +1,15 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use qw_common::error::ChainError;
 use qw_common::types::{PublicKey, SecretKey};
 
-use crate::address::{MerkleProof, P2mrAddress, build_p2mr_script_pubkey, build_p2mr_witness};
+use crate::address::{
+    MAX_MERKLE_TREE_DEPTH, MerkleProof, P2mrAddress, build_p2mr_script_pubkey, build_p2mr_witness,
+    verify_p2mr_control_block,
+};
 
 // ── Transaction data structures ─────────────────────────────────────
 
@@ -28,7 +33,10 @@ pub struct TxInput {
     pub txid: String,
     /// Previous output index.
     pub vout: u32,
-    /// Witness data (for P2MR spending).
+    /// Legacy or nested-`SegWit` `scriptSig` bytes (empty for native `SegWit`/P2MR).
+    #[serde(default)]
+    pub script_sig: Vec<u8>,
+    /// Witness data (for `SegWit`/P2MR spending).
     #[serde(skip)]
     pub witness: Vec<Vec<u8>>,
     /// Sequence number (default: 0xFFFFFFFF).
@@ -73,78 +81,229 @@ pub struct P2mrTxParams<'a> {
 
 // ── Fee estimation ──────────────────────────────────────────────────
 
-/// Estimate transaction size for fee calculation.
-///
-/// P2MR transactions are larger than standard due to PQC signatures.
-/// ML-DSA-65 signature: ~3309 bytes, public key hash in script: ~34 bytes.
-fn estimate_tx_vsize(num_inputs: usize, num_outputs: usize, sig_size: usize) -> u64 {
-    // Base transaction overhead (version + locktime + counts)
-    let base: u64 = 10;
-    // Each input: txid(32) + vout(4) + sequence(4) + empty scriptsig(1)
-    let input_base: u64 = 41;
-    // Each output: value(8) + script_pubkey(34)
-    let output_size: u64 = 42;
-    // Witness per input: signature + script + control_block
-    // Script: ~34 bytes, control block: ~33 bytes minimum
-    let witness_per_input = sig_size as u64 + 34 + 33 + 10; // +10 for varint overhead
+/// BIP-340 Schnorr signature length (`SIGHASH_DEFAULT`) used by BIP-360 P2MR
+/// script-path spends today.
+pub const P2MR_SCHNORR_SIG_SIZE: usize = 64;
 
-    // SegWit vsize = (weight / 4), weight = base*4 + witness*1
-    let non_witness = base + input_base * num_inputs as u64 + output_size * num_outputs as u64;
-    let witness = witness_per_input * num_inputs as u64;
-    let weight = non_witness * 4 + witness;
-    weight.div_ceil(4)
+/// Length of the spec-form `<32B x-only pubkey> OP_CHECKSIG` P2MR leaf script.
+const P2MR_LEAF_SCRIPT_SIZE: usize = 34;
+
+/// Default BIP-360 wallet Merkle tree depth (depth 1 -> 33-byte control block).
+const DEFAULT_P2MR_MERKLE_DEPTH: usize = 1;
+
+/// Standard dust threshold in satoshis below which a change output is omitted.
+const DUST_THRESHOLD_SATS: u64 = 546;
+
+/// Exact byte length of a Bitcoin `CompactSize` integer.
+const fn compact_size_len(value: usize) -> u64 {
+    let v = value as u64;
+    if v < 0xFD {
+        1
+    } else if v <= 0xFFFF {
+        3
+    } else if v <= 0xFFFF_FFFF {
+        5
+    } else {
+        9
+    }
 }
 
-/// Calculate the transaction fee.
+/// Compute the exact serialized virtual size (`vsize = ceil(weight / 4)`) for
+/// a P2MR transaction with `num_inputs` native P2MR inputs of Merkle depth
+/// `merkle_depth` and `num_outputs` P2MR outputs, using checked arithmetic.
 ///
 /// # Errors
-/// Returns `ChainError::TransactionBuild` if inputs don't cover the amount + fee.
+/// Returns `ChainError::TransactionBuild` on arithmetic overflow.
+pub fn estimate_p2mr_tx_vsize(
+    num_inputs: usize,
+    num_outputs: usize,
+    sig_size: usize,
+    merkle_depth: usize,
+) -> Result<u64, ChainError> {
+    let n_in = u64::try_from(num_inputs)
+        .map_err(|_| ChainError::TransactionBuild("input count overflow".into()))?;
+    let n_out = u64::try_from(num_outputs)
+        .map_err(|_| ChainError::TransactionBuild("output count overflow".into()))?;
+
+    // Non-witness bytes:
+    //   version(4) + varint(n_in) + n_in * (txid 32 + vout 4 + empty scriptSig 1 + seq 4)
+    //   + varint(n_out) + n_out * (value 8 + varint(34) 1 + scriptPubKey 34) + locktime(4)
+    let input_bytes = n_in
+        .checked_mul(41)
+        .ok_or_else(|| ChainError::TransactionBuild("input byte size overflow".into()))?;
+    let output_bytes = n_out
+        .checked_mul(43)
+        .ok_or_else(|| ChainError::TransactionBuild("output byte size overflow".into()))?;
+
+    let non_witness = 4u64
+        .checked_add(compact_size_len(num_inputs))
+        .and_then(|v| v.checked_add(input_bytes))
+        .and_then(|v| v.checked_add(compact_size_len(num_outputs)))
+        .and_then(|v| v.checked_add(output_bytes))
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| ChainError::TransactionBuild("non-witness size overflow".into()))?;
+
+    let witness_bytes = if num_inputs == 0 {
+        0u64
+    } else {
+        let control_block_len = merkle_depth
+            .checked_mul(32)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| ChainError::TransactionBuild("control block length overflow".into()))?;
+        let sig_item = compact_size_len(sig_size)
+            .checked_add(
+                u64::try_from(sig_size)
+                    .map_err(|_| ChainError::TransactionBuild("signature size overflow".into()))?,
+            )
+            .ok_or_else(|| ChainError::TransactionBuild("signature item overflow".into()))?;
+        let script_item = compact_size_len(P2MR_LEAF_SCRIPT_SIZE) + P2MR_LEAF_SCRIPT_SIZE as u64;
+        let cb_item = compact_size_len(control_block_len)
+            .checked_add(
+                u64::try_from(control_block_len).map_err(|_| {
+                    ChainError::TransactionBuild("control block size overflow".into())
+                })?,
+            )
+            .ok_or_else(|| ChainError::TransactionBuild("control block item overflow".into()))?;
+        // Per-input stack: varint(3) + sig_item + script_item + cb_item
+        let witness_per_input = 1u64
+            .checked_add(sig_item)
+            .and_then(|v| v.checked_add(script_item))
+            .and_then(|v| v.checked_add(cb_item))
+            .ok_or_else(|| ChainError::TransactionBuild("witness item size overflow".into()))?;
+        // 2 bytes for BIP-144 marker(0x00) + flag(0x01)
+        2u64.checked_add(
+            witness_per_input.checked_mul(n_in).ok_or_else(|| {
+                ChainError::TransactionBuild("total witness size overflow".into())
+            })?,
+        )
+        .ok_or_else(|| ChainError::TransactionBuild("witness section overflow".into()))?
+    };
+
+    let weight = non_witness
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(witness_bytes))
+        .ok_or_else(|| ChainError::TransactionBuild("transaction weight overflow".into()))?;
+    Ok(weight.div_ceil(4))
+}
+
+/// Calculate the transaction fee for a depth-1 P2MR transaction.
+#[must_use]
 pub fn calculate_fee(
     num_inputs: usize,
     num_outputs: usize,
     sig_size: usize,
     fee_rate_sat_per_vbyte: u64,
 ) -> u64 {
-    let vsize = estimate_tx_vsize(num_inputs, num_outputs, sig_size);
-    vsize * fee_rate_sat_per_vbyte
+    estimate_p2mr_tx_vsize(num_inputs, num_outputs, sig_size, DEFAULT_P2MR_MERKLE_DEPTH)
+        .map_or(u64::MAX, |vsize| {
+            vsize.saturating_mul(fee_rate_sat_per_vbyte)
+        })
+}
+
+/// Compute exact `(weight_wu, vsize_vb)` directly from a transaction's legacy
+/// and full wire serializations.
+///
+/// # Errors
+/// Returns `ChainError::TransactionBuild` if serialization fails.
+pub fn tx_weight_and_vsize(tx: &Transaction) -> Result<(u64, u64), ChainError> {
+    let base_size = u64::try_from(serialize_tx_legacy(tx)?.len())
+        .map_err(|_| ChainError::TransactionBuild("base size overflow".into()))?;
+    let total_size = u64::try_from(serialize_transaction(tx)?.len())
+        .map_err(|_| ChainError::TransactionBuild("total size overflow".into()))?;
+    let weight = base_size
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(total_size))
+        .ok_or_else(|| ChainError::TransactionBuild("weight overflow".into()))?;
+    Ok((weight, weight.div_ceil(4)))
 }
 
 // ── Transaction construction ────────────────────────────────────────
 
-/// Build an unsigned P2MR transaction.
+/// Build an unsigned P2MR transaction priced for the default BIP-360 depth-1
+/// Schnorr (`64`-byte) script-path spend produced by [`sign_p2mr_input`].
+///
+/// For script trees deeper than depth 1 (up to [`MAX_MERKLE_TREE_DEPTH`]), call
+/// [`build_unsigned_transaction_with_depth`].
 ///
 /// # Errors
 /// Returns `ChainError::InsufficientFunds` if UTXOs don't cover amount + fee.
-/// Returns `ChainError::TransactionBuild` for other construction errors.
+/// Returns `ChainError::TransactionBuild` for empty/duplicate UTXOs or overflow.
 pub fn build_unsigned_transaction(params: &P2mrTxParams<'_>) -> Result<Transaction, ChainError> {
+    build_unsigned_transaction_with_depth(params, DEFAULT_P2MR_MERKLE_DEPTH)
+}
+
+/// Build an unsigned P2MR transaction priced for inputs spent at explicit
+/// BIP-360 Merkle proof depth `merkle_depth` (`1..=128`).
+///
+/// # Errors
+/// Returns `ChainError::InsufficientFunds` if UTXOs don't cover amount + fee.
+/// Returns `ChainError::TransactionBuild` for empty/duplicate UTXOs, invalid
+/// depth, or arithmetic overflow.
+pub fn build_unsigned_transaction_with_depth(
+    params: &P2mrTxParams<'_>,
+    merkle_depth: usize,
+) -> Result<Transaction, ChainError> {
     if params.utxos.is_empty() {
         return Err(ChainError::TransactionBuild("no UTXOs provided".into()));
     }
+    if merkle_depth == 0 || merkle_depth > MAX_MERKLE_TREE_DEPTH {
+        return Err(ChainError::TransactionBuild(format!(
+            "invalid P2MR Merkle depth {merkle_depth} (expected 1..={MAX_MERKLE_TREE_DEPTH})"
+        )));
+    }
 
-    let total_input: u64 = params.utxos.iter().map(|u| u.value).sum();
+    let mut seen_outpoints = HashSet::with_capacity(params.utxos.len());
+    let mut total_input = 0u64;
+    for utxo in params.utxos {
+        let txid_wire = outpoint_bytes(&utxo.txid)?;
+        if !seen_outpoints.insert((txid_wire, utxo.vout)) {
+            return Err(ChainError::TransactionBuild(format!(
+                "duplicate UTXO outpoint {}:{}",
+                utxo.txid, utxo.vout
+            )));
+        }
+        total_input = total_input
+            .checked_add(utxo.value)
+            .ok_or_else(|| ChainError::TransactionBuild("total input value overflow".into()))?;
+    }
 
-    // Estimate fee (2 outputs: destination + change)
-    let sig_size = 3309; // ML-DSA-65 signature size
-    let fee = calculate_fee(
-        params.utxos.len(),
-        2,
-        sig_size,
-        params.fee_rate_sat_per_vbyte,
-    );
-
-    let required = params
+    let vsize_2out =
+        estimate_p2mr_tx_vsize(params.utxos.len(), 2, P2MR_SCHNORR_SIG_SIZE, merkle_depth)?;
+    let fee_2out = vsize_2out
+        .checked_mul(params.fee_rate_sat_per_vbyte)
+        .ok_or_else(|| ChainError::TransactionBuild("fee calculation overflow".into()))?;
+    let required_2out = params
         .amount
-        .checked_add(fee)
-        .ok_or_else(|| ChainError::TransactionBuild("amount overflow".into()))?;
+        .checked_add(fee_2out)
+        .ok_or_else(|| ChainError::TransactionBuild("amount + fee overflow".into()))?;
 
-    if total_input < required {
+    let vsize_1out =
+        estimate_p2mr_tx_vsize(params.utxos.len(), 1, P2MR_SCHNORR_SIG_SIZE, merkle_depth)?;
+    let fee_1out = vsize_1out
+        .checked_mul(params.fee_rate_sat_per_vbyte)
+        .ok_or_else(|| ChainError::TransactionBuild("fee calculation overflow".into()))?;
+    let required_1out = params
+        .amount
+        .checked_add(fee_1out)
+        .ok_or_else(|| ChainError::TransactionBuild("amount + fee overflow".into()))?;
+
+    if total_input < required_1out {
         return Err(ChainError::InsufficientFunds {
-            required,
+            required: required_1out,
             available: total_input,
         });
     }
 
-    let change = total_input - required;
+    let change_value = if total_input >= required_2out {
+        let potential_change = total_input - required_2out;
+        if potential_change > DUST_THRESHOLD_SATS {
+            Some(potential_change)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let inputs: Vec<TxInput> = params
         .utxos
@@ -152,6 +311,7 @@ pub fn build_unsigned_transaction(params: &P2mrTxParams<'_>) -> Result<Transacti
         .map(|utxo| TxInput {
             txid: utxo.txid.clone(),
             vout: utxo.vout,
+            script_sig: Vec::new(),
             witness: Vec::new(),
             sequence: 0xFFFF_FFFF,
         })
@@ -162,8 +322,7 @@ pub fn build_unsigned_transaction(params: &P2mrTxParams<'_>) -> Result<Transacti
         script_pubkey: build_p2mr_script_pubkey(&params.destination.merkle_root),
     }];
 
-    // Only add change output if change is above dust threshold (546 sats)
-    if change > 546 {
+    if let Some(change) = change_value {
         outputs.push(TxOutput {
             value: change,
             script_pubkey: build_p2mr_script_pubkey(&params.change_address.merkle_root),
@@ -210,6 +369,14 @@ pub fn compute_taproot_sighash(
             "BIP-341 sighash needs the spent UTXO of every input: {} inputs, {} UTXOs given",
             tx.inputs.len(),
             spent_utxos.len()
+        )));
+    }
+
+    // Per BIP-141, native witness program spends (including SegWit v2 P2MR)
+    // MUST have an empty scriptSig on the input being signed.
+    if !tx.inputs[input_index].script_sig.is_empty() {
+        return Err(ChainError::TransactionBuild(format!(
+            "native P2MR input {input_index} must have an empty scriptSig per BIP-141"
         )));
     }
 
@@ -283,13 +450,86 @@ pub fn sign_p2mr_input(
     public_key: &PublicKey,
     merkle_proof: &MerkleProof,
 ) -> Result<(), ChainError> {
-    let leaf_hash = crate::address::p2mr_leaf_hash(public_key)?;
-    let sighash = compute_taproot_sighash(tx, input_index, spent_utxos, &leaf_hash)?;
+    if input_index >= tx.inputs.len() {
+        return Err(ChainError::TransactionBuild(format!(
+            "input index {input_index} out of range (tx has {} inputs)",
+            tx.inputs.len()
+        )));
+    }
+    if spent_utxos.len() != tx.inputs.len() {
+        return Err(ChainError::TransactionBuild(format!(
+            "BIP-341 sighash needs the spent UTXO of every input: {} inputs, {} UTXOs given",
+            tx.inputs.len(),
+            spent_utxos.len()
+        )));
+    }
 
+    // Per BIP-141, native witness program spends (including SegWit v2 P2MR)
+    // MUST have an empty scriptSig on the input being signed.
+    if !tx.inputs[input_index].script_sig.is_empty() {
+        return Err(ChainError::TransactionBuild(format!(
+            "native P2MR input {input_index} must have an empty scriptSig per BIP-141"
+        )));
+    }
+
+    // Reject duplicate outpoints and verify every tx input matches its spent UTXO.
+    let mut seen_outpoints = HashSet::with_capacity(tx.inputs.len());
+    for (idx, (input, utxo)) in tx.inputs.iter().zip(spent_utxos.iter()).enumerate() {
+        let inp_txid = outpoint_bytes(&input.txid)?;
+        let utxo_txid = outpoint_bytes(&utxo.txid)?;
+        if !seen_outpoints.insert((inp_txid, input.vout)) {
+            return Err(ChainError::TransactionBuild(format!(
+                "duplicate transaction input outpoint {}:{}",
+                input.txid, input.vout
+            )));
+        }
+        if inp_txid != utxo_txid || input.vout != utxo.vout {
+            return Err(ChainError::TransactionBuild(format!(
+                "input {idx} outpoint ({}:{}) does not match spent_utxos[{idx}] ({}:{})",
+                input.txid, input.vout, utxo.txid, utxo.vout
+            )));
+        }
+    }
+
+    // Verify secret_key corresponds to public_key on secp256k1.
+    let expected_xonly = crate::address::p2mr_xonly_key(public_key)?;
+    let derived_xonly = qw_crypto::schnorr::derive_xonly_pubkey(secret_key)
+        .map_err(|e| ChainError::TransactionBuild(format!("invalid signing secret key: {e}")))?;
+    if derived_xonly != expected_xonly {
+        return Err(ChainError::TransactionBuild(
+            "secret_key does not match public_key x-only key".into(),
+        ));
+    }
+
+    // Validate Merkle proof depth, leaf hash, and commitment against the spent UTXO's P2MR scriptPubKey.
+    if merkle_proof.path.is_empty() || merkle_proof.path.len() > MAX_MERKLE_TREE_DEPTH {
+        return Err(ChainError::TransactionBuild(format!(
+            "invalid P2MR Merkle proof depth {} (must be in 1..={MAX_MERKLE_TREE_DEPTH})",
+            merkle_proof.path.len()
+        )));
+    }
+    let leaf_hash = crate::address::p2mr_leaf_hash(public_key)?;
+    if merkle_proof.leaf_hash != leaf_hash {
+        return Err(ChainError::TransactionBuild(
+            "merkle_proof.leaf_hash does not match public_key leaf script".into(),
+        ));
+    }
+    let target_spk = &spent_utxos[input_index].script_pubkey;
+    if target_spk.len() != 34 || target_spk[0] != 0x52 || target_spk[1] != 0x20 {
+        return Err(ChainError::TransactionBuild(format!(
+            "spent UTXO at index {input_index} is not a valid 34-byte P2MR scriptPubKey"
+        )));
+    }
+    let expected_root: [u8; 32] = target_spk[2..34]
+        .try_into()
+        .map_err(|_| ChainError::TransactionBuild("invalid P2MR root slice".into()))?;
+
+    let sighash = compute_taproot_sighash(tx, input_index, spent_utxos, &leaf_hash)?;
     let signature = qw_crypto::schnorr::schnorr_sign_prehash(secret_key, &sighash)
         .map_err(|e| ChainError::TransactionBuild(format!("signing failed: {e}")))?;
 
     let witness = build_p2mr_witness(&signature, public_key, merkle_proof)?;
+    verify_p2mr_control_block(&witness.control_block, &witness.script, &expected_root)?;
 
     // Flatten witness into the standard format: [stack items..., script, control_block]
     let mut witness_data: Vec<Vec<u8>> = witness.stack;
@@ -325,16 +565,17 @@ fn outpoint_bytes(txid_hex: &str) -> Result<[u8; 32], ChainError> {
     Ok(bytes)
 }
 
-/// Write all inputs in wire format (outpoint + empty `scriptSig` + sequence).
+/// Write all inputs in wire format (outpoint + `scriptSig` + sequence).
 ///
-/// `SegWit` spends carry their unlocking data in the witness, so the
-/// `scriptSig` is always empty here. Shared by the legacy and full serializers.
+/// Preserves each input's `script_sig` bytes verbatim (empty for native `SegWit`
+/// and P2MR spends, non-empty for legacy and nested-`SegWit` spends).
 fn write_inputs(buf: &mut Vec<u8>, inputs: &[TxInput]) -> Result<(), ChainError> {
     encode_varint(buf, inputs.len());
     for input in inputs {
         buf.extend_from_slice(&outpoint_bytes(&input.txid)?);
         buf.extend_from_slice(&input.vout.to_le_bytes());
-        buf.push(0x00); // empty scriptSig (CompactSize 0)
+        encode_varint(buf, input.script_sig.len());
+        buf.extend_from_slice(&input.script_sig);
         buf.extend_from_slice(&input.sequence.to_le_bytes());
     }
     Ok(())
@@ -353,7 +594,7 @@ fn write_outputs(buf: &mut Vec<u8>, outputs: &[TxOutput]) {
 /// Serialize the legacy (non-witness) transaction encoding.
 ///
 /// This is the exact byte sequence a transaction id commits to: version,
-/// inputs (empty `scriptSig`), outputs and locktime — no marker/flag/witness.
+/// inputs (with their `script_sig`), outputs, and locktime — no marker/flag/witness.
 ///
 /// # Errors
 /// Returns `ChainError::TransactionBuild` if an input holds an invalid txid.
@@ -366,12 +607,18 @@ pub fn serialize_tx_legacy(tx: &Transaction) -> Result<Vec<u8>, ChainError> {
     Ok(buf)
 }
 
-/// Serialize the full transaction in BIP-144 `SegWit` wire format
-/// (marker/flag + per-input witness stacks).
+/// Serialize a transaction in canonical Bitcoin wire format per BIP-144:
+/// emits `SegWit` marker (`0x00`), flag (`0x01`), and witness stacks if and
+/// only if at least one input has a non-empty witness stack; otherwise emits
+/// the standard legacy serialization.
 ///
 /// # Errors
 /// Returns `ChainError::TransactionBuild` if an input holds an invalid txid.
 pub fn serialize_transaction(tx: &Transaction) -> Result<Vec<u8>, ChainError> {
+    let has_witness = tx.inputs.iter().any(|i| !i.witness.is_empty());
+    if !has_witness {
+        return serialize_tx_legacy(tx);
+    }
     let mut buf = Vec::new();
     buf.extend_from_slice(&tx.version.to_le_bytes());
     buf.push(0x00); // SegWit marker
@@ -567,11 +814,12 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
             .map_err(|_| ChainError::TransactionBuild("invalid outpoint txid".into()))?;
         txid_bytes.reverse(); // wire (little-endian) -> display (big-endian)
         let vout = reader.read_u32_le()?;
-        let _script_sig = reader.read_var_bytes()?;
+        let script_sig = reader.read_var_bytes()?;
         let sequence = reader.read_u32_le()?;
         inputs.push(TxInput {
             txid: hex::encode(txid_bytes),
             vout,
+            script_sig,
             witness: Vec::new(),
             sequence,
         });
@@ -601,6 +849,13 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
                 stack.push(reader.read_var_bytes()?);
             }
             input.witness = stack;
+        }
+        // Per BIP-144: marker/flag serialization MUST NOT be used when all
+        // witness stacks are empty.
+        if inputs.iter().all(|i| i.witness.is_empty()) {
+            return Err(ChainError::TransactionBuild(
+                "BIP-144 forbids SegWit marker/flag when all witness stacks are empty".into(),
+            ));
         }
     }
 
@@ -648,13 +903,13 @@ mod tests {
     use qw_crypto::provider::ecdsa::EcdsaProvider;
 
     fn test_pubkey() -> PublicKey {
-        // Compressed SEC1 secp256k1 key (only secp256k1-capable keys can back
-        // a spendable P2MR leaf — see `p2mr_xonly_key`).
-        let mut bytes = vec![0x02];
-        bytes.extend_from_slice(&[0x42; 32]);
+        // Valid on-curve compressed secp256k1 point (1 * G).
         PublicKey {
             algorithm: Algorithm::EcdsaSecp256k1,
-            bytes,
+            bytes: hex::decode(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
         }
     }
 
@@ -677,6 +932,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "ab".repeat(32),
                 vout: 0,
+                script_sig: vec![],
                 witness: vec![],
                 sequence: 0xFFFF_FFFE,
             }],
@@ -687,6 +943,8 @@ mod tests {
             locktime: 42,
         };
         let raw = serialize_transaction(&tx).unwrap();
+        // Per BIP-144, empty witness uses legacy encoding (no 0x00 0x01 marker/flag).
+        assert_eq!(raw, serialize_tx_legacy(&tx).unwrap());
         let restored = deserialize_transaction(&raw).unwrap();
         assert_eq!(restored.version, 2);
         assert_eq!(restored.locktime, 42);
@@ -717,6 +975,7 @@ mod tests {
                         "fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f",
                     ),
                     vout: 0,
+                    script_sig: vec![],
                     witness: vec![],
                     sequence: 0xffff_ffee,
                 },
@@ -725,6 +984,7 @@ mod tests {
                         "ef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a",
                     ),
                     vout: 1,
+                    script_sig: vec![],
                     witness: vec![],
                     sequence: 0xffff_ffff,
                 },
@@ -790,6 +1050,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "not-hex".into(),
                 vout: 0,
+                script_sig: vec![],
                 witness: vec![],
                 sequence: 0xffff_ffff,
             }],
@@ -797,6 +1058,92 @@ mod tests {
             locktime: 0,
         };
         assert!(serialize_tx_legacy(&tx).is_err());
+    }
+
+    #[test]
+    fn legacy_tx_with_non_empty_script_sig_preserves_bytes_and_txid() {
+        // Synthetic 225-byte legacy P2PKH transaction with a 106-byte scriptSig
+        // (71B DER signature + 33B compressed pubkey).
+        let mut script_sig = Vec::with_capacity(106);
+        script_sig.push(0x47);
+        script_sig.extend_from_slice(&[0x30; 71]);
+        script_sig.push(0x21);
+        script_sig.extend_from_slice(
+            &hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+                .unwrap(),
+        );
+        assert_eq!(script_sig.len(), 106);
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                txid: "12".repeat(32),
+                vout: 0,
+                script_sig: script_sig.clone(),
+                witness: vec![],
+                sequence: 0xFFFF_FFFF,
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 50_000,
+                    script_pubkey: hex::decode(
+                        "76a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac",
+                    )
+                    .unwrap(),
+                },
+                TxOutput {
+                    value: 49_000,
+                    script_pubkey: hex::decode(
+                        "76a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac",
+                    )
+                    .unwrap(),
+                },
+            ],
+            locktime: 0,
+        };
+        let raw = serialize_transaction(&tx).unwrap();
+        assert_eq!(raw.len(), 225);
+        let expected_txid = double_sha256(&raw);
+
+        let decoded = deserialize_transaction(&raw).unwrap();
+        assert_eq!(decoded.inputs[0].script_sig, script_sig);
+        assert_eq!(serialize_transaction(&decoded).unwrap(), raw);
+        assert_eq!(compute_txid(&decoded).unwrap(), expected_txid);
+    }
+
+    #[test]
+    fn mixed_inputs_and_empty_stack_item_witness_roundtrip() {
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![
+                TxInput {
+                    txid: "aa".repeat(32),
+                    vout: 0,
+                    script_sig: vec![0x16, 0x00, 0x14], // nested SegWit-like scriptSig
+                    witness: vec![],                    // empty stack on input 0
+                    sequence: 0xFFFF_FFFF,
+                },
+                TxInput {
+                    txid: "bb".repeat(32),
+                    vout: 1,
+                    script_sig: vec![],
+                    witness: vec![vec![], vec![0xDE, 0xAD]], // non-empty stack with empty element
+                    sequence: 0xFFFF_FFFF,
+                },
+            ],
+            outputs: vec![TxOutput {
+                value: 100_000,
+                script_pubkey: build_p2mr_script_pubkey(&dest.merkle_root),
+            }],
+            locktime: 0,
+        };
+        let wire = serialize_transaction(&tx).unwrap();
+        let decoded = deserialize_transaction(&wire).unwrap();
+        assert_eq!(decoded.inputs[0].script_sig, vec![0x16, 0x00, 0x14]);
+        assert_eq!(decoded.inputs[0].witness.len(), 0);
+        assert_eq!(decoded.inputs[1].witness, vec![vec![], vec![0xDE, 0xAD]]);
+        assert_eq!(serialize_transaction(&decoded).unwrap(), wire);
     }
 
     // ── Fee calculation ─────────────────────────────────────────────
@@ -869,34 +1216,56 @@ mod tests {
     // ── Successful transaction build ────────────────────────────────
 
     #[test]
-    fn build_tx_with_change() {
-        let pk = test_pubkey();
-        let dest = generate_p2mr_address(&pk, "tb").unwrap();
-        let change = generate_p2mr_address(&pk, "tb").unwrap();
+    fn build_tx_with_change_matches_exact_signed_weight_and_fee() {
+        let provider = EcdsaProvider;
+        let kp = provider.generate_keypair().unwrap();
+        let sender = generate_p2mr_address(&kp.public_key, "tb").unwrap();
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
 
-        let utxos = vec![make_utxo(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            0,
-            10_000_000, // 0.1 BTC
-        )];
-
-        let params = P2mrTxParams {
-            utxos: &utxos,
-            destination: &dest,
-            amount: 1_000_000,
-            change_address: &change,
-            fee_rate_sat_per_vbyte: 10,
+        let utxo = Utxo {
+            txid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            vout: 0,
+            value: 200_000,
+            script_pubkey: build_p2mr_script_pubkey(&sender.merkle_root),
         };
 
-        let tx = build_unsigned_transaction(&params).unwrap();
+        let fee_rate = 10;
+        let params = P2mrTxParams {
+            utxos: std::slice::from_ref(&utxo),
+            destination: &dest,
+            amount: 100_000,
+            change_address: &sender,
+            fee_rate_sat_per_vbyte: fee_rate,
+        };
+
+        let mut tx = build_unsigned_transaction(&params).unwrap();
         assert_eq!(tx.version, 2);
         assert_eq!(tx.inputs.len(), 1);
         assert_eq!(tx.outputs.len(), 2); // destination + change
-        assert_eq!(tx.outputs[0].value, 1_000_000);
+        assert_eq!(tx.outputs[0].value, 100_000);
 
-        // Change should be total - amount - fee
-        let fee = calculate_fee(1, 2, 3309, 10);
-        assert_eq!(tx.outputs[1].value, 10_000_000 - 1_000_000 - fee);
+        let (_root, proof) = crate::address::default_p2mr_tree(&kp.public_key).unwrap();
+        sign_p2mr_input(
+            &mut tx,
+            0,
+            std::slice::from_ref(&utxo),
+            &kp.secret_key,
+            &kp.public_key,
+            &proof,
+        )
+        .unwrap();
+
+        // Independently verify serialized base/full sizes, weight, vsize, and exact fee.
+        let base_bytes = serialize_tx_legacy(&tx).unwrap().len();
+        let full_bytes = serialize_transaction(&tx).unwrap().len();
+        assert_eq!(base_bytes, 137);
+        assert_eq!(full_bytes, 274);
+        let (weight, vsize) = tx_weight_and_vsize(&tx).unwrap();
+        assert_eq!(weight, 685);
+        assert_eq!(vsize, 172);
+        let actual_fee = utxo.value - tx.outputs[0].value - tx.outputs[1].value;
+        assert_eq!(actual_fee, 1_720);
+        assert_eq!(actual_fee, vsize * fee_rate);
     }
 
     // ── Dust change omitted ─────────────────────────────────────────
@@ -907,7 +1276,7 @@ mod tests {
         let dest = generate_p2mr_address(&pk, "tb").unwrap();
         let change = generate_p2mr_address(&pk, "tb").unwrap();
 
-        let fee = calculate_fee(1, 2, 3309, 1);
+        let fee = calculate_fee(1, 2, P2MR_SCHNORR_SIG_SIZE, 1);
         // Set UTXO value so change would be exactly dust (< 546)
         let utxo_value = 100_000 + fee + 100; // 100 sats change (dust)
 
@@ -938,6 +1307,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "aa".repeat(32),
                 vout: 0,
+                script_sig: vec![],
                 witness: vec![],
                 sequence: 0xFFFF_FFFF,
             }],
@@ -969,6 +1339,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "aa".repeat(32),
                 vout: 0,
+                script_sig: vec![],
                 witness: vec![],
                 sequence: 0xFFFF_FFFF,
             }],
@@ -1008,6 +1379,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "aa".repeat(32),
                 vout: 0,
+                script_sig: vec![],
                 witness: vec![],
                 sequence: 0xFFFF_FFFF,
             }],
@@ -1187,6 +1559,138 @@ mod tests {
     }
 
     #[test]
+    fn sign_p2mr_rejects_mismatched_vout_wrong_sibling_and_wrong_secret_key() {
+        let provider = EcdsaProvider;
+        let kp = provider.generate_keypair().unwrap();
+        let other_kp = provider.generate_keypair().unwrap();
+        let addr = generate_p2mr_address(&kp.public_key, "tb").unwrap();
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
+
+        let utxo = Utxo {
+            txid: "cc".repeat(32),
+            vout: 0,
+            value: 500_000,
+            script_pubkey: build_p2mr_script_pubkey(&addr.merkle_root),
+        };
+        let params = P2mrTxParams {
+            utxos: std::slice::from_ref(&utxo),
+            destination: &dest,
+            amount: 100_000,
+            change_address: &addr,
+            fee_rate_sat_per_vbyte: 10,
+        };
+        let mut tx = build_unsigned_transaction(&params).unwrap();
+        let (_root, proof) = crate::address::default_p2mr_tree(&kp.public_key).unwrap();
+
+        // 1. Mismatched vout in spent_utxos
+        let mut wrong_vout = utxo.clone();
+        wrong_vout.vout = 7;
+        assert!(
+            sign_p2mr_input(
+                &mut tx,
+                0,
+                &[wrong_vout],
+                &kp.secret_key,
+                &kp.public_key,
+                &proof,
+            )
+            .is_err()
+        );
+        assert_eq!(tx.inputs[0].witness.len(), 0);
+
+        // 2. Wrong Merkle sibling
+        let mut wrong_proof = proof.clone();
+        wrong_proof.path[0] = [0x99; 32];
+        assert!(
+            sign_p2mr_input(
+                &mut tx,
+                0,
+                std::slice::from_ref(&utxo),
+                &kp.secret_key,
+                &kp.public_key,
+                &wrong_proof,
+            )
+            .is_err()
+        );
+        assert_eq!(tx.inputs[0].witness.len(), 0);
+
+        // 3. Mismatched secret_key / public_key pair
+        assert!(
+            sign_p2mr_input(
+                &mut tx,
+                0,
+                std::slice::from_ref(&utxo),
+                &other_kp.secret_key,
+                &kp.public_key,
+                &proof,
+            )
+            .is_err()
+        );
+        assert_eq!(tx.inputs[0].witness.len(), 0);
+
+        // 4. Non-empty scriptSig on native P2MR input violates BIP-141
+        tx.inputs[0].script_sig = vec![0x01];
+        assert!(
+            sign_p2mr_input(
+                &mut tx,
+                0,
+                std::slice::from_ref(&utxo),
+                &kp.secret_key,
+                &kp.public_key,
+                &proof,
+            )
+            .is_err()
+        );
+        assert_eq!(tx.inputs[0].witness.len(), 0);
+    }
+
+    #[test]
+    fn build_tx_with_explicit_merkle_depth_matches_signed_vsize() {
+        let provider = EcdsaProvider;
+        let kp = provider.generate_keypair().unwrap();
+        let dest = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
+        let leaf_hash = crate::address::p2mr_leaf_hash(&kp.public_key).unwrap();
+
+        for (depth, expected_vsize) in [(1usize, 172u64), (2, 180), (8, 228), (128, 1_188)] {
+            let path = vec![[0xAA; 32]; depth];
+            let mut root = leaf_hash;
+            for sibling in &path {
+                root = crate::address::tapbranch_hash(&root, sibling);
+            }
+            let sender =
+                crate::address::generate_p2mr_address_from_merkle_root(root, "tb").unwrap();
+            let proof = MerkleProof { leaf_hash, path };
+            let utxo = Utxo {
+                txid: "dd".repeat(32),
+                vout: 0,
+                value: 200_000,
+                script_pubkey: build_p2mr_script_pubkey(&root),
+            };
+            let params = P2mrTxParams {
+                utxos: std::slice::from_ref(&utxo),
+                destination: &dest,
+                amount: 100_000,
+                change_address: &sender,
+                fee_rate_sat_per_vbyte: 10,
+            };
+            let mut tx = build_unsigned_transaction_with_depth(&params, depth).unwrap();
+            sign_p2mr_input(
+                &mut tx,
+                0,
+                std::slice::from_ref(&utxo),
+                &kp.secret_key,
+                &kp.public_key,
+                &proof,
+            )
+            .unwrap();
+            let (_weight, actual_vsize) = tx_weight_and_vsize(&tx).unwrap();
+            assert_eq!(actual_vsize, expected_vsize, "depth {depth} vsize mismatch");
+            let actual_fee = utxo.value - tx.outputs[0].value - tx.outputs[1].value;
+            assert_eq!(actual_fee, actual_vsize * 10, "depth {depth} fee mismatch");
+        }
+    }
+
+    #[test]
     fn deserialize_rejects_malformed_wire_inputs() {
         let addr = generate_p2mr_address(&test_pubkey(), "tb").unwrap();
         let tx = Transaction {
@@ -1194,6 +1698,7 @@ mod tests {
             inputs: vec![TxInput {
                 txid: "aa".repeat(32),
                 vout: 1,
+                script_sig: vec![],
                 witness: vec![vec![0xDE, 0xAD]],
                 sequence: 0xFFFF_FFFF,
             }],
@@ -1237,5 +1742,20 @@ mod tests {
         zero_outputs.push(0x00); // 0 outputs
         zero_outputs.extend_from_slice(&0u32.to_le_bytes());
         assert!(deserialize_transaction(&zero_outputs).is_err());
+
+        // 7. BIP-144 forbids SegWit marker/flag when every witness stack is empty
+        let mut empty_witness_segwit = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01];
+        empty_witness_segwit.extend_from_slice(&[0x11; 32]);
+        empty_witness_segwit.extend_from_slice(&0u32.to_le_bytes());
+        empty_witness_segwit.push(0x00); // empty scriptSig
+        empty_witness_segwit.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        empty_witness_segwit.push(0x01); // 1 output
+        empty_witness_segwit.extend_from_slice(&50_000u64.to_le_bytes());
+        let spk = build_p2mr_script_pubkey(&addr.merkle_root);
+        empty_witness_segwit.push(34);
+        empty_witness_segwit.extend_from_slice(&spk);
+        empty_witness_segwit.push(0x00); // empty witness stack for input 0
+        empty_witness_segwit.extend_from_slice(&0u32.to_le_bytes());
+        assert!(deserialize_transaction(&empty_witness_segwit).is_err());
     }
 }

@@ -168,30 +168,34 @@ mod tests {
 
     #[test]
     fn secret_key_zeroize_on_drop() {
-        let bytes_ptr: *const u8;
-        let len: usize;
-        {
-            let sk = SecretKey::new(Algorithm::MlDsa65, vec![0xAB; 32]);
-            bytes_ptr = sk.bytes.as_ptr();
-            len = sk.bytes.len();
-            assert_eq!(sk.as_bytes(), &[0xAB; 32]);
-            // sk is dropped here, zeroize should run
-        }
-        // Note: This test verifies the Zeroize derive is present.
-        // In practice, reading freed memory is UB and not reliable for testing.
-        // The real guarantee comes from the ZeroizeOnDrop derive.
-        let _ = (bytes_ptr, len);
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SecretKey>();
+
+        let mut sk = SecretKey::new(Algorithm::MlDsa65, vec![0xAB; 32]);
+        assert_eq!(sk.as_bytes(), &[0xAB; 32]);
+        sk.zeroize();
+        assert!(sk.as_bytes().iter().all(|&b| b == 0));
     }
 
     #[test]
-    fn secret_key_does_not_implement_debug() {
-        // SecretKey intentionally does not implement Debug.
-        // This is a compile-time guarantee; if it did, this wouldn't compile
-        // due to format_args! requirements. We verify by ensuring this module compiles.
-        fn assert_not_debug<T>() {
-            // If SecretKey implemented Debug, this would be ambiguous
+    fn secret_key_does_not_implement_debug_or_clone() {
+        // Genuine compile-time negative trait assertions (same mechanism as
+        // `static_assertions::assert_not_impl_any!`): if `SecretKey` ever gains
+        // `Debug` or `Clone`, both impls match and compilation fails with E0283.
+        trait NotDebug<A> {
+            fn assert() {}
         }
-        assert_not_debug::<SecretKey>();
+        impl<T: ?Sized> NotDebug<()> for T {}
+        impl<T: ?Sized + fmt::Debug> NotDebug<u8> for T {}
+
+        trait NotClone<A> {
+            fn assert() {}
+        }
+        impl<T: ?Sized> NotClone<()> for T {}
+        impl<T: Clone> NotClone<u8> for T {}
+
+        <SecretKey as NotDebug<_>>::assert();
+        <SecretKey as NotClone<_>>::assert();
     }
 
     #[test]

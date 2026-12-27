@@ -11,7 +11,7 @@ bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4,unspent
 bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4
 # Raw P2PK compressed scriptPubKey (0x21 <33B valid secp256k1 pubkey> OP_CHECKSIG) -> EXPOSED_AT_REST
 script:210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac,unspent
-# Raw P2MR SegWit v2 scriptPubKey (BIP-360) -> EXPOSED_ON_SPEND (until PQ opcodes activate)
+# Raw P2MR SegWit v2 scriptPubKey (BIP-360) -> UNDETERMINED pre-activation (EXPOSED_ON_SPEND with --bip360-active)
 script:5220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,unspent
 # Provably unspendable OP_RETURN -> UNDETERMINED (BIP-362 v0.8.1 C45)
 script:6a04deadbeef

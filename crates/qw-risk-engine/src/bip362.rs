@@ -27,9 +27,11 @@
 //! exposure category.
 
 use k256::PublicKey as Secp256k1PublicKey;
+use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::schnorr::VerifyingKey as SchnorrVerifyingKey;
 use serde::{Deserialize, Serialize};
 
+use crate::analyzer::hash160;
 use crate::model::{AddressAnalysis, AddressType};
 
 /// Specification reference tag recorded in structured outputs.
@@ -508,6 +510,107 @@ fn classify_hash_commitment_script(
             "VERIFY: check spend history on-chain to distinguish EXPOSED_ON_SPEND vs EXPOSED_AT_REST.",
         ),
     }
+}
+
+/// Return the 20-byte `HASH160` key hash for a P2PKH or P2WPKH `scriptPubKey`,
+/// or `None` for any other script type.
+#[must_use]
+pub fn extract_keyhash_from_script(script_pubkey: &[u8]) -> Option<[u8; 20]> {
+    // P2PKH: 76 a9 14 <20B> 88 ac
+    if script_pubkey.len() == 25
+        && script_pubkey[0] == 0x76
+        && script_pubkey[1] == 0xA9
+        && script_pubkey[2] == 0x14
+        && script_pubkey[23] == 0x88
+        && script_pubkey[24] == 0xAC
+    {
+        return script_pubkey[3..23].try_into().ok();
+    }
+    // P2WPKH: 00 14 <20B>
+    if script_pubkey.len() == 22 && script_pubkey[0] == 0x00 && script_pubkey[1] == 0x14 {
+        return script_pubkey[2..22].try_into().ok();
+    }
+    None
+}
+
+/// Parse a valid SEC1 secp256k1 public key (compressed, uncompressed, or valid
+/// hybrid) and return the `HASH160` digests of BOTH its compressed and
+/// uncompressed encodings (for BIP-362 ref `v0.9.0` cross-script key matching).
+#[must_use]
+pub fn exposed_pubkey_hash160s_from_pubkey_bytes(bytes: &[u8]) -> Vec<[u8; 20]> {
+    let pk = match bytes.len() {
+        33 if matches!(bytes[0], 0x02 | 0x03) => Secp256k1PublicKey::from_sec1_bytes(bytes).ok(),
+        65 if bytes[0] == 0x04 => Secp256k1PublicKey::from_sec1_bytes(bytes).ok(),
+        65 if matches!(bytes[0], 0x06 | 0x07) => {
+            let y_is_odd = (bytes[64] & 1) == 1;
+            let expected_odd = bytes[0] == 0x07;
+            if y_is_odd == expected_odd {
+                let mut uncompressed = [0u8; 65];
+                uncompressed[0] = 0x04;
+                uncompressed[1..].copy_from_slice(&bytes[1..]);
+                Secp256k1PublicKey::from_sec1_bytes(&uncompressed).ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(pk) = pk else {
+        return Vec::new();
+    };
+    let compressed = pk.to_encoded_point(true);
+    let uncompressed = pk.to_encoded_point(false);
+    let mut out = vec![
+        hash160(compressed.as_bytes()),
+        hash160(uncompressed.as_bytes()),
+    ];
+    if bytes.len() == 65 && matches!(bytes[0], 0x06 | 0x07) {
+        out.push(hash160(bytes));
+    }
+    out
+}
+
+/// Extract the `HASH160` digests (compressed & uncompressed forms) of every
+/// valid secp256k1 public key directly exposed in a P2PK or bare multisig
+/// `scriptPubKey`.
+#[must_use]
+pub fn exposed_pubkey_hash160s_from_script(script_pubkey: &[u8]) -> Vec<[u8; 20]> {
+    if let Some(pushed) = extract_p2pk_push(script_pubkey) {
+        return exposed_pubkey_hash160s_from_pubkey_bytes(pushed);
+    }
+    if script_pubkey.len() >= 4 && script_pubkey[script_pubkey.len() - 1] == 0xAE {
+        let m_op = script_pubkey[0];
+        let n_op = script_pubkey[script_pubkey.len() - 2];
+        let m = match m_op {
+            0x00 => Some(0usize),
+            0x51..=0x60 => Some(usize::from(m_op - 0x50)),
+            _ => None,
+        };
+        if let (Some(m), true) = (m, (0x51..=0x60).contains(&n_op)) {
+            let n = usize::from(n_op - 0x50);
+            if m <= n {
+                let mut pos = 1usize;
+                let end = script_pubkey.len() - 2;
+                let mut hashes = Vec::new();
+                let mut count = 0usize;
+                while pos < end {
+                    let Some((slot, next)) = read_data_push(script_pubkey, pos, end) else {
+                        return Vec::new();
+                    };
+                    if slot.len() != 33 && slot.len() != 65 {
+                        return Vec::new();
+                    }
+                    hashes.extend(exposed_pubkey_hash160s_from_pubkey_bytes(slot));
+                    pos = next;
+                    count += 1;
+                }
+                if count == n {
+                    return hashes;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Detect standard hash-commitment script types from raw `scriptPubKey` bytes.

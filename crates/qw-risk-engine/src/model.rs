@@ -95,7 +95,7 @@ impl std::fmt::Display for RiskLevel {
 }
 
 const fn default_data_complete() -> bool {
-    true
+    false
 }
 
 /// Raw analysis data collected for an address.
@@ -107,7 +107,7 @@ pub struct AddressAnalysis {
     pub address_type: AddressType,
     /// Whether the public key has been exposed on-chain (directly in output or via spending).
     pub public_key_exposed: bool,
-    /// Number of times this address has been reused (received transactions).
+    /// Number of prior outgoing spends / reuse events observed for this address.
     pub reuse_count: u32,
     /// Total balance in satoshis.
     pub balance_sats: u64,
@@ -179,15 +179,22 @@ impl Default for ScoringWeights {
 }
 
 impl ScoringWeights {
-    /// Validate that weights sum to approximately 1.0.
+    /// Validate that every weight is finite and non-negative and that the sum
+    /// is approximately 1.0.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        let sum = self.public_key_exposure
-            + self.address_reuse
-            + self.address_type
-            + self.asset_value
-            + self.dormancy
-            + self.defi_exposure;
+        let weights = [
+            self.public_key_exposure,
+            self.address_reuse,
+            self.address_type,
+            self.asset_value,
+            self.dormancy,
+            self.defi_exposure,
+        ];
+        if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return false;
+        }
+        let sum: f64 = weights.iter().sum();
         (sum - 1.0).abs() < 0.01
     }
 }
@@ -252,6 +259,41 @@ mod tests {
             defi_exposure: 0.0,
         };
         assert!(!bad.is_valid());
+
+        // Negative weights summing to 1.0 must also be rejected.
+        let negative = ScoringWeights {
+            public_key_exposure: 1.5,
+            address_reuse: -0.5,
+            address_type: 0.0,
+            asset_value: 0.0,
+            dormancy: 0.0,
+            defi_exposure: 0.0,
+        };
+        assert!(!negative.is_valid());
+
+        // Non-finite weights must be rejected.
+        let nan_weights = ScoringWeights {
+            public_key_exposure: f64::NAN,
+            ..ScoringWeights::default()
+        };
+        assert!(!nan_weights.is_valid());
+    }
+
+    #[test]
+    fn missing_data_complete_defaults_fail_closed_to_false() {
+        let json = r#"{
+            "address": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+            "address_type": "P2pkh",
+            "public_key_exposed": false,
+            "reuse_count": 0,
+            "balance_sats": 0,
+            "dormancy_days": 0,
+            "tx_count": 0,
+            "defi_interaction_count": 0,
+            "has_locked_defi_funds": false
+        }"#;
+        let parsed: AddressAnalysis = serde_json::from_str(json).unwrap();
+        assert!(!parsed.data_complete);
     }
 
     #[test]

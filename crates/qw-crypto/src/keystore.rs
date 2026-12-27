@@ -1,24 +1,32 @@
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::Argon2;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use qw_common::algorithm::Algorithm;
 use qw_common::error::CryptoError;
 use qw_common::types::{KeyPair, PublicKey, SecretKey};
 
 use crate::entropy::validate_entropy_source;
+use crate::registry::ProviderRegistry;
 
 // ── Argon2id parameters (OWASP recommended) ─────────────────────────
 
 const ARGON2_MEMORY_KIB: u32 = 65_536; // 64 MB
 const ARGON2_ITERATIONS: u32 = 3;
 const ARGON2_PARALLELISM: u32 = 4;
+const MIN_ARGON2_MEMORY_KIB: u32 = 8_192;
+const MAX_ARGON2_MEMORY_KIB: u32 = 1_048_576; // 1 GiB cap to prevent DoS
+const MAX_ARGON2_ITERATIONS: u32 = 32;
+const MAX_ARGON2_PARALLELISM: u32 = 16;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12; // AES-256-GCM standard nonce
 const KEY_LEN: usize = 32; // AES-256
+const KEYSTORE_VERSION_LEGACY_V1: u32 = 1;
+const KEYSTORE_VERSION_AAD_V2: u32 = 2;
+const KEYPAIR_CHECK_MSG: &[u8] = b"qnexora-keystore-keypair-consistency-v1";
 
 // ── Keystore JSON format ────────────────────────────────────────────
 
@@ -52,36 +60,122 @@ pub struct KdfParams {
 // ── Core functions ──────────────────────────────────────────────────
 
 /// Derive an AES-256 encryption key from a password using Argon2id.
-fn derive_key(password: &[u8], salt: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
+/// Returned inside [`Zeroizing`] so key material is wiped on every return path.
+fn derive_key(
+    password: &[u8],
+    salt: &[u8],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+    if params.memory_kib < MIN_ARGON2_MEMORY_KIB || params.memory_kib > MAX_ARGON2_MEMORY_KIB {
+        return Err(CryptoError::PasswordDerivation(format!(
+            "Argon2 memory_kib {} out of allowed range [{MIN_ARGON2_MEMORY_KIB}, {MAX_ARGON2_MEMORY_KIB}]",
+            params.memory_kib
+        )));
+    }
+    if params.iterations == 0 || params.iterations > MAX_ARGON2_ITERATIONS {
+        return Err(CryptoError::PasswordDerivation(format!(
+            "Argon2 iterations {} out of allowed range [1, {MAX_ARGON2_ITERATIONS}]",
+            params.iterations
+        )));
+    }
+    if params.parallelism == 0 || params.parallelism > MAX_ARGON2_PARALLELISM {
+        return Err(CryptoError::PasswordDerivation(format!(
+            "Argon2 parallelism {} out of allowed range [1, {MAX_ARGON2_PARALLELISM}]",
+            params.parallelism
+        )));
+    }
+    if salt.len() < SALT_LEN {
+        return Err(CryptoError::PasswordDerivation(format!(
+            "Argon2 salt too short: got {} bytes, need at least {SALT_LEN}",
+            salt.len()
+        )));
+    }
+
     let argon2 = Argon2::new(
         argon2::Algorithm::Argon2id,
         argon2::Version::V0x13,
         argon2::Params::new(
-            ARGON2_MEMORY_KIB,
-            ARGON2_ITERATIONS,
-            ARGON2_PARALLELISM,
+            params.memory_kib,
+            params.iterations,
+            params.parallelism,
             Some(KEY_LEN),
         )
         .map_err(|e| CryptoError::PasswordDerivation(format!("invalid Argon2 params: {e}")))?,
     );
 
-    let mut key = [0u8; KEY_LEN];
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(password, salt, &mut key)
+        .hash_password_into(password, salt, key.as_mut())
         .map_err(|e| CryptoError::PasswordDerivation(format!("Argon2id failed: {e}")))?;
 
     Ok(key)
 }
 
+/// Canonical AES-GCM AAD binding keystore metadata (version, algorithm, public key, KDF params).
+fn keystore_aad(
+    version: u32,
+    algorithm: Algorithm,
+    public_key_hex: &str,
+    kdf_params: &KdfParams,
+) -> Vec<u8> {
+    format!(
+        "qnexora-ks|v={version}|alg={algorithm}|pk={public_key_hex}|salt={}|mem={}|iter={}|par={}",
+        kdf_params.salt_hex, kdf_params.memory_kib, kdf_params.iterations, kdf_params.parallelism
+    )
+    .into_bytes()
+}
+
+/// Cryptographically verify that `keypair.secret_key` and `keypair.public_key`
+/// share the same algorithm, valid sizes, and actually sign/verify together.
+fn verify_keypair_consistency(keypair: &KeyPair) -> Result<(), CryptoError> {
+    if keypair.secret_key.algorithm() != keypair.public_key.algorithm {
+        return Err(CryptoError::Keystore(
+            "secret key algorithm does not match public key algorithm".into(),
+        ));
+    }
+    let registry = ProviderRegistry::with_defaults()?;
+    let provider = registry.get(keypair.public_key.algorithm)?;
+    if keypair.public_key.bytes.len() != provider.public_key_size() {
+        return Err(CryptoError::Keystore(format!(
+            "public key length {} does not match expected {} for {}",
+            keypair.public_key.bytes.len(),
+            provider.public_key_size(),
+            keypair.public_key.algorithm
+        )));
+    }
+    if keypair.secret_key.as_bytes().len() != provider.secret_key_size() {
+        return Err(CryptoError::Keystore(format!(
+            "secret key length {} does not match expected {} for {}",
+            keypair.secret_key.as_bytes().len(),
+            provider.secret_key_size(),
+            keypair.public_key.algorithm
+        )));
+    }
+
+    let sig = provider
+        .sign(&keypair.secret_key, KEYPAIR_CHECK_MSG)
+        .map_err(|e| CryptoError::Keystore(format!("keypair self-sign check failed: {e}")))?;
+    let valid = provider
+        .verify(&keypair.public_key, KEYPAIR_CHECK_MSG, &sig)
+        .map_err(|e| CryptoError::Keystore(format!("keypair self-verify check failed: {e}")))?;
+    if !valid {
+        return Err(CryptoError::Keystore(
+            "decrypted secret key does not match keystore public key".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Encrypt a secret key with a password, producing a keystore file.
 ///
 /// # Errors
-/// Returns `CryptoError::Cipher` on encryption failure.
+/// Returns `CryptoError::Cipher` or `CryptoError::Keystore` on encryption or
+/// keypair consistency failure.
 pub fn encrypt_keypair(keypair: &KeyPair, password: &[u8]) -> Result<KeystoreFile, CryptoError> {
     if password.is_empty() {
         return Err(CryptoError::Keystore("password must not be empty".into()));
     }
-
+    verify_keypair_consistency(keypair)?;
     validate_entropy_source()?;
 
     let mut salt = [0u8; SALT_LEN];
@@ -90,46 +184,61 @@ pub fn encrypt_keypair(keypair: &KeyPair, password: &[u8]) -> Result<KeystoreFil
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let mut encryption_key = derive_key(password, &salt)?;
+    let kdf_params = KdfParams {
+        salt_hex: hex_encode(&salt),
+        memory_kib: ARGON2_MEMORY_KIB,
+        iterations: ARGON2_ITERATIONS,
+        parallelism: ARGON2_PARALLELISM,
+    };
+    let public_key_hex = hex_encode(&keypair.public_key.bytes);
+    let encryption_key = derive_key(password, &salt, &kdf_params)?;
 
-    let cipher = Aes256Gcm::new_from_slice(&encryption_key)
+    let cipher = Aes256Gcm::new_from_slice(encryption_key.as_ref())
         .map_err(|e| CryptoError::Cipher(format!("AES-256-GCM init failed: {e}")))?;
 
     let nonce = Nonce::from_slice(&nonce_bytes);
+    let aad = keystore_aad(
+        KEYSTORE_VERSION_AAD_V2,
+        keypair.public_key.algorithm,
+        &public_key_hex,
+        &kdf_params,
+    );
     let ciphertext = cipher
-        .encrypt(nonce, keypair.secret_key.as_bytes())
+        .encrypt(
+            nonce,
+            Payload {
+                msg: keypair.secret_key.as_bytes(),
+                aad: &aad,
+            },
+        )
         .map_err(|e| CryptoError::Cipher(format!("encryption failed: {e}")))?;
 
-    // Zeroize the derived key immediately after use
-    encryption_key.zeroize();
-
     Ok(KeystoreFile {
-        version: 1,
+        version: KEYSTORE_VERSION_AAD_V2,
         algorithm: keypair.public_key.algorithm,
         crypto: KeystoreCrypto {
             cipher: "aes-256-gcm".into(),
             ciphertext_hex: hex_encode(&ciphertext),
             kdf: "argon2id".into(),
-            kdf_params: KdfParams {
-                salt_hex: hex_encode(&salt),
-                memory_kib: ARGON2_MEMORY_KIB,
-                iterations: ARGON2_ITERATIONS,
-                parallelism: ARGON2_PARALLELISM,
-            },
+            kdf_params,
             nonce_hex: hex_encode(&nonce_bytes),
         },
-        public_key_hex: hex_encode(&keypair.public_key.bytes),
+        public_key_hex,
     })
 }
 
-/// Decrypt a keystore file with a password, recovering the keypair.
+/// Decrypt a keystore file (`v2` metadata-bound AAD or legacy `v1` empty AAD)
+/// with a password, recovering and verifying the keypair.
 ///
 /// # Errors
-/// Returns `CryptoError::Cipher` on decryption failure (wrong password or corrupted data).
+/// Returns `CryptoError::Cipher` or `CryptoError::Keystore` on unsupported
+/// version, wrong password, malformed metadata/hex/nonce, tampered AAD, or
+/// mismatched public/secret keys.
 pub fn decrypt_keystore(keystore: &KeystoreFile, password: &[u8]) -> Result<KeyPair, CryptoError> {
-    if keystore.version != 1 {
+    if keystore.version != KEYSTORE_VERSION_LEGACY_V1 && keystore.version != KEYSTORE_VERSION_AAD_V2
+    {
         return Err(CryptoError::Keystore(format!(
-            "unsupported keystore version: {}",
+            "unsupported keystore version: {} (supported: v1 legacy, v2 AAD-authenticated)",
             keystore.version
         )));
     }
@@ -150,30 +259,60 @@ pub fn decrypt_keystore(keystore: &KeystoreFile, password: &[u8]) -> Result<KeyP
         .map_err(|e| CryptoError::Keystore(format!("invalid salt hex: {e}")))?;
     let nonce_bytes = hex_decode(&keystore.crypto.nonce_hex)
         .map_err(|e| CryptoError::Keystore(format!("invalid nonce hex: {e}")))?;
+    if nonce_bytes.len() != NONCE_LEN {
+        return Err(CryptoError::Keystore(format!(
+            "invalid nonce length: expected {NONCE_LEN} bytes, got {}",
+            nonce_bytes.len()
+        )));
+    }
     let ciphertext = hex_decode(&keystore.crypto.ciphertext_hex)
         .map_err(|e| CryptoError::Keystore(format!("invalid ciphertext hex: {e}")))?;
+    if ciphertext.len() < 16 {
+        return Err(CryptoError::Keystore(
+            "ciphertext too short (missing 16-byte GCM auth tag)".into(),
+        ));
+    }
     let pk_bytes = hex_decode(&keystore.public_key_hex)
         .map_err(|e| CryptoError::Keystore(format!("invalid public key hex: {e}")))?;
 
-    let mut encryption_key = derive_key(password, &salt)?;
+    let encryption_key = derive_key(password, &salt, &keystore.crypto.kdf_params)?;
 
-    let cipher = Aes256Gcm::new_from_slice(&encryption_key)
+    let cipher = Aes256Gcm::new_from_slice(encryption_key.as_ref())
         .map_err(|e| CryptoError::Cipher(format!("AES-256-GCM init failed: {e}")))?;
 
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let sk_bytes = cipher.decrypt(nonce, ciphertext.as_ref()).map_err(|_| {
+    let sk_bytes = match keystore.version {
+        KEYSTORE_VERSION_AAD_V2 => {
+            let aad = keystore_aad(
+                keystore.version,
+                keystore.algorithm,
+                &keystore.public_key_hex,
+                &keystore.crypto.kdf_params,
+            );
+            cipher.decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext.as_ref(),
+                    aad: &aad,
+                },
+            )
+        }
+        KEYSTORE_VERSION_LEGACY_V1 => cipher.decrypt(nonce, ciphertext.as_ref()),
+        _ => unreachable!("version validated above"),
+    }
+    .map_err(|_| {
         CryptoError::Cipher("decryption failed: wrong password or corrupted data".into())
     })?;
 
-    encryption_key.zeroize();
-
-    Ok(KeyPair {
+    let keypair = KeyPair {
         secret_key: SecretKey::new(keystore.algorithm, sk_bytes),
         public_key: PublicKey {
             algorithm: keystore.algorithm,
             bytes: pk_bytes,
         },
-    })
+    };
+    verify_keypair_consistency(&keypair)?;
+    Ok(keypair)
 }
 
 /// Serialize a keystore to JSON.
@@ -248,14 +387,27 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
         return Err("odd-length hex string".into());
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| format!("{e}")))
-        .collect()
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -275,7 +427,7 @@ mod tests {
         let password = b"strong-test-password-123!";
 
         let keystore = encrypt_keypair(&kp, password).unwrap();
-        assert_eq!(keystore.version, 1);
+        assert_eq!(keystore.version, 2);
         assert_eq!(keystore.algorithm, Algorithm::EcdsaSecp256k1);
         assert_eq!(keystore.crypto.cipher, "aes-256-gcm");
         assert_eq!(keystore.crypto.kdf, "argon2id");
@@ -476,5 +628,30 @@ mod tests {
     #[test]
     fn hex_decode_invalid_char_rejected() {
         assert!(hex_decode("zzzz").is_err());
+        // Non-ASCII UTF-8 bytes must return Err without panicking on char boundaries
+        assert!(hex_decode("你好").is_err());
+    }
+
+    #[test]
+    fn mismatched_public_key_and_corrupted_nonce_are_rejected_without_panic() {
+        let provider = EcdsaProvider;
+        let kp1 = provider.generate_keypair().unwrap();
+        let kp2 = provider.generate_keypair().unwrap();
+        let password = b"audit-regression-pwd";
+
+        // Tampered public key metadata must fail decryption/consistency check
+        let mut tampered = encrypt_keypair(&kp1, password).unwrap();
+        tampered.public_key_hex = hex_encode(&kp2.public_key.bytes);
+        assert!(decrypt_keystore(&tampered, password).is_err());
+
+        // Short 1-byte nonce must return Err instead of panicking in Nonce::from_slice
+        let mut bad_nonce = encrypt_keypair(&kp1, password).unwrap();
+        bad_nonce.crypto.nonce_hex = "aa".into();
+        assert!(decrypt_keystore(&bad_nonce, password).is_err());
+
+        // Non-ASCII hex in keystore fields must return Err without panic
+        let mut bad_utf8 = encrypt_keypair(&kp1, password).unwrap();
+        bad_utf8.crypto.kdf_params.salt_hex = "中文测试".into();
+        assert!(decrypt_keystore(&bad_utf8, password).is_err());
     }
 }
