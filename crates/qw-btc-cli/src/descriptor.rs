@@ -364,6 +364,9 @@ pub fn render_descriptor_audit_markdown(report: &DescriptorAuditReport) -> Strin
 
 fn split_and_verify_checksum(raw: &str) -> Result<(&str, bool, Option<bool>), String> {
     if let Some((body, provided)) = raw.rsplit_once('#') {
+        if body.contains('#') {
+            return Err("unexpected '#' character inside descriptor body".into());
+        }
         if provided.len() != 8 {
             return Err(format!(
                 "invalid BIP-380 checksum length (expected 8 chars, got {})",
@@ -506,26 +509,15 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 
 const MAX_BIP32_CHILD_INDEX: u32 = 0x7FFF_FFFF; // 2^31 - 1
 
-fn parse_derivation_step(
-    step: &str,
-    allow_hardened: bool,
-    allow_wildcard: bool,
-) -> Result<(), String> {
+fn parse_derivation_step(step: &str, allow_wildcard: bool) -> Result<(), String> {
     if step.is_empty() {
         return Err("empty derivation step in descriptor".into());
     }
-    let (core, is_hardened) = if let Some(s) = step.strip_suffix('\'') {
-        (s, true)
-    } else if let Some(s) = step.strip_suffix('h') {
-        (s, true)
-    } else if let Some(s) = step.strip_suffix('H') {
-        (s, true)
-    } else {
-        (step, false)
-    };
-    if is_hardened && !allow_hardened {
-        return Err("hardened derivation step is not allowed on a public extended key".into());
-    }
+    // Per BIP-380: only `'` and lowercase `h` are valid hardened indicators (uppercase `H` is invalid).
+    let core = step
+        .strip_suffix('\'')
+        .or_else(|| step.strip_suffix('h'))
+        .unwrap_or(step);
     if core == "*" {
         if allow_wildcard {
             return Ok(());
@@ -558,7 +550,7 @@ fn validate_key_origin(origin: &str) -> Result<(), String> {
         return Err("invalid key origin fingerprint (expected 8 hex characters)".into());
     }
     for step in parts {
-        parse_derivation_step(step, true, false)?;
+        parse_derivation_step(step, false)?;
     }
     Ok(())
 }
@@ -597,12 +589,12 @@ fn validate_key_expression(expr: &str, allow_xonly: bool) -> Result<(), String> 
     if EXT_PUB_PREFIXES.iter().any(|p| key_core.starts_with(p))
         || EXT_PRIV_PREFIXES.iter().any(|p| key_core.starts_with(p))
     {
-        let Some(is_private) = validate_bip32_extended_key(key_core) else {
+        if validate_bip32_extended_key(key_core).is_none() {
             return Err("malformed BIP-32 extended key in descriptor".into());
-        };
+        }
         for (idx, step) in deriv_steps.iter().enumerate() {
             let is_last = idx + 1 == deriv_steps.len();
-            parse_derivation_step(step, is_private, is_last)?;
+            parse_derivation_step(step, is_last)?;
         }
         return Ok(());
     }
@@ -1054,6 +1046,111 @@ mod tests {
     }
 
     #[test]
+    fn bip380_all_official_key_and_checksum_vectors_match_spec() {
+        // Official BIP-380 checksum/charset vectors
+        for valid_desc in ["raw(deadbeef)#89f8spxm", "raw(deadbeef)"] {
+            let row = DescriptorInputRow {
+                descriptor: valid_desc.into(),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_ok(),
+                "expected valid BIP-380 checksum vector: {valid_desc}"
+            );
+        }
+        for bad_desc in [
+            "raw(deadbeef)#",
+            "raw(deadbeef)#89f8spxmx",
+            "raw(deadbeef)#89f8spx",
+            "raw(deedbeef)#89f8spxm",
+            "raw(deedbeef)##9f8spxm",
+            "raw(Ü)#00000000",
+        ] {
+            let row = DescriptorInputRow {
+                descriptor: bad_desc.into(),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_err(),
+                "expected invalid BIP-380 checksum vector to fail: {bad_desc}"
+            );
+        }
+
+        // All 21 official BIP-380 valid key expressions
+        let valid_keys = [
+            "0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "04a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd5b8dec5235a0fa8722476c7709c02559e3aa73aa03918ba2d492eea75abea235",
+            "[deadbeef/0h/0h/0h]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0'/0'/0']0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0'/0h/0']0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "5KYZdUEo39z3FPrtuX2QbbwGnNP5zTd7yyr2SC1j299sBCnWjss",
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1",
+            "xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL",
+            "[deadbeef/0h/1h/2h]xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL",
+            "[deadbeef/0h/1h/2h]xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/3/4/5",
+            "[deadbeef/0h/1h/2h]xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/3/4/5/*",
+            "xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/3h/4h/5h/*",
+            "xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/3h/4h/5h/*h",
+            "[deadbeef/0h/1h/2]xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/3h/4h/5h/*h",
+            "xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc",
+            "[deadbeef/0h/1h/2h]xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc",
+            "[deadbeef/0h/1h/2h]xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3/4/5",
+            "[deadbeef/0h/1h/2h]xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3/4/5/*",
+            "xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3h/4h/5h/*",
+            "xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3h/4h/5h/*h",
+            "[deadbeef/0h/1h/2]xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3h/4h/5h/*h",
+        ];
+        for key in valid_keys {
+            let row = DescriptorInputRow {
+                descriptor: format!("pk({key})"),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_ok(),
+                "expected official BIP-380 valid key to pass: {key}"
+            );
+        }
+
+        // All 16 official BIP-380 invalid key expressions
+        let invalid_keys = [
+            "[deadbeef/0h/0h/0h/*]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0h/0h/0h/]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbef/0h/0h/0h]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeeef/0h/0h/0h]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0f/0f/0f]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/-0/-0/-0]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0H/0H/0H]0260b2003c386519fc9eadf2b5cf124dd8eea4c4e68d5e154050a9346ea98ce600",
+            "[deadbeef/0h/1h/2]xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/3H/4h/5h/*H",
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1/0",
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1/*",
+            "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U/2147483648",
+            "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U/1aa",
+            "[aaaaaaaa][aaaaaaaa]xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U/2147483647'/0",
+            "aaaaaaaa]xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U/2147483647'/0",
+            "[gaaaaaaa]xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U/2147483647'/0",
+            "[deadbeef]",
+        ];
+        for key in invalid_keys {
+            let row = DescriptorInputRow {
+                descriptor: format!("pk({key})"),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_err(),
+                "expected official BIP-380 invalid key to fail: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn bip380_invalid_key_expressions_and_nested_errors_are_rejected() {
         let valid_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
         let valid_xpub = "xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ";
@@ -1062,9 +1159,9 @@ mod tests {
             format!("pk([deadbee]{valid_pk})"),
             format!("pk([deadbeef0]{valid_pk})"),
             format!("pk([deadbeeg]{valid_pk})"),
-            // Hardened derivation on xpub
-            format!("pk({valid_xpub}/0')"),
-            format!("pk({valid_xpub}/*h)"),
+            // Uppercase H hardened indicator is invalid per BIP-380
+            format!("pk([deadbeef/0H]{valid_pk})"),
+            format!("pk({valid_xpub}/*H)"),
             // Out-of-range child index (>= 2^31)
             format!("pk([deadbeef/2147483648]{valid_pk})"),
             format!("pk({valid_xpub}/2147483648)"),

@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use qw_chain_btc::rpc::{parse_btc_value_to_sats, parse_raw_json_btc_to_sats};
+use qw_chain_btc::rpc::{parse_btc_decimal_to_sats, parse_btc_value_to_sats};
 use qw_risk_engine::analyzer::address_to_script_pubkey;
 use qw_risk_engine::bip362::{
     BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
@@ -158,10 +158,7 @@ pub fn parse_listunspent_json(input: &str) -> Result<Vec<CoreListUnspentEntry>, 
 fn parse_btc_amount_to_sats(val: &serde_json::Value, outpoint: &str) -> Result<u64, String> {
     let safe_outpoint = redact_private_keys(outpoint);
     match val {
-        serde_json::Value::String(s) => parse_raw_json_btc_to_sats(
-            &serde_json::to_string(s).unwrap_or_default(),
-            &safe_outpoint,
-        ),
+        serde_json::Value::String(s) => parse_btc_decimal_to_sats(s, &safe_outpoint),
         _ => parse_btc_value_to_sats(val, &safe_outpoint),
     }
     .map_err(|e| redact_private_keys(&e))
