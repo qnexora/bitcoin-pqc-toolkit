@@ -94,17 +94,18 @@ pub fn parse_btc_decimal_to_sats(raw: &str, context: &str) -> Result<u64, String
         (s, 0i32)
     };
 
-    let (whole_str, frac_str) = match mantissa.split_once('.') {
+    let (whole_str, frac_str, has_dot) = match mantissa.split_once('.') {
         Some((w, f)) => {
             if f.contains('.') {
                 return Err(format!("malformed BTC amount {safe_raw} for {context}"));
             }
-            (w, f)
+            (w, f, true)
         }
-        None => (mantissa, ""),
+        None => (mantissa, "", false),
     };
 
-    if (whole_str.is_empty() && frac_str.is_empty())
+    if whole_str.is_empty()
+        || (has_dot && frac_str.is_empty())
         || !whole_str.bytes().all(|b| b.is_ascii_digit())
         || !frac_str.bytes().all(|b| b.is_ascii_digit())
     {
@@ -479,6 +480,8 @@ mod tests {
         assert!(parse_raw_json_btc_to_sats("1.00000000000000001", "tx:9").is_err());
         assert!(parse_raw_json_btc_to_sats("21000000.000000001", "tx:10").is_err());
         assert!(parse_raw_json_btc_to_sats("1e-400", "tx:11").is_err());
+        assert!(parse_btc_decimal_to_sats(".5", "tx:11b").is_err());
+        assert!(parse_btc_decimal_to_sats("1.", "tx:11c").is_err());
         // Non-numeric secret passed into amount must not be echoed in errors.
         let secret_err = parse_btc_decimal_to_sats(
             "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1",
