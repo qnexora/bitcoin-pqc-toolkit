@@ -1,7 +1,7 @@
 use qw_chain_btc::address::{build_p2mr_script_pubkey, default_p2mr_tree, generate_p2mr_address};
 use qw_chain_btc::transaction::{
-    P2mrTxParams, Utxo, build_unsigned_transaction, calculate_fee, compute_taproot_sighash,
-    serialize_transaction, sign_p2mr_input,
+    P2MR_SCHNORR_SIG_SIZE, P2mrTxParams, Utxo, build_unsigned_transaction, calculate_fee,
+    compute_taproot_sighash, serialize_transaction, sign_p2mr_input, tx_weight_and_vsize,
 };
 /// End-to-end BTC P2MR transaction flow test.
 ///
@@ -59,11 +59,10 @@ fn full_p2mr_transaction_flow() {
     assert_eq!(utxo.script_pubkey[1], 0x20); // push 32 bytes
     assert_eq!(&utxo.script_pubkey[2..], &sender_addr.merkle_root);
 
-    // Step 5: Calculate fee
+    // Step 5: Calculate fee for actual 64-byte BIP-340 Schnorr spend
     let fee_rate = 10; // sats/vbyte
-    let fee = calculate_fee(1, 2, 3309, fee_rate);
-    assert!(fee > 0, "fee must be positive");
-    assert!(fee < 1_000_000, "fee should be reasonable, got {fee} sats");
+    let fee = calculate_fee(1, 2, P2MR_SCHNORR_SIG_SIZE, fee_rate);
+    assert_eq!(fee, 1_720, "1-in-2-out depth-1 P2MR at 10 sat/vB is 172 vB");
 
     // Step 6: Build unsigned transaction
     let send_amount = 5_000_000; // 0.05 BTC
@@ -142,13 +141,14 @@ fn full_p2mr_transaction_flow() {
         "control block leaf version should be 0xC0"
     );
 
-    // Step 10: Serialize
+    // Step 10: Serialize and verify actual signed weight matches paid fee
     let raw = serialize_transaction(&tx).unwrap();
-    assert!(
-        raw.len() > 100,
-        "serialized tx should be substantial, got {} bytes",
-        raw.len()
-    );
+    assert_eq!(raw.len(), 274, "1-in-2-out depth-1 P2MR wire size is 274 B");
+    let (weight, vsize) = tx_weight_and_vsize(&tx).unwrap();
+    assert_eq!(weight, 685);
+    assert_eq!(vsize, 172);
+    let actual_fee = utxo.value - tx.outputs[0].value - tx.outputs[1].value;
+    assert_eq!(actual_fee, vsize * fee_rate);
 
     // Verify the raw bytes contain the version
     assert_eq!(raw[0..4], [0x02, 0x00, 0x00, 0x00], "tx version 2 LE");
@@ -228,10 +228,13 @@ fn p2mr_address_type_is_quantum_safe() {
         data_complete: true,
     };
     let scorer = qw_risk_engine::scorer::RiskScorer::with_defaults();
-    let report = scorer.score(&analysis);
+    let pre_report = scorer.score(&analysis);
+    assert_eq!(pre_report.level, qw_risk_engine::model::RiskLevel::Unknown);
+    let report = scorer.score_with_bip360(&analysis, true);
+    assert_eq!(report.level, qw_risk_engine::model::RiskLevel::Safe);
     assert!(
         report.score <= 15,
-        "P2MR address should have low risk score, got {}",
+        "P2MR address should have low risk score once activated, got {}",
         report.score
     );
 }

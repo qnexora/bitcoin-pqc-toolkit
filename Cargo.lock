@@ -1412,6 +1412,7 @@ dependencies = [
  "proptest",
  "qw-common",
  "reqwest",
+ "ripemd",
  "rstest",
  "serde",
  "serde_json",

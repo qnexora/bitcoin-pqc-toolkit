@@ -5,17 +5,21 @@
 //! each entry under BIP-362 (fail-closed), and estimates transitional
 //! migration vsize and fee budgets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use qw_risk_engine::analyzer::detect_address_type;
+use qw_risk_engine::analyzer::{address_to_script_pubkey, detect_address_type};
 use qw_risk_engine::bip362::{
     BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
     classify_address_analysis_with_bip360, classify_script_pubkey_with_bip360,
+    exposed_pubkey_hash160s_from_pubkey_bytes, exposed_pubkey_hash160s_from_script,
+    extract_keyhash_from_script,
 };
 use qw_risk_engine::model::{AddressAnalysis, AddressType};
+
+use crate::descriptor::{contains_private_key_material, redact_private_keys};
 
 /// Representative virtual size (vB) of a 1-in-1-out transitional consolidation
 /// spend to a fresh, never-spent P2WPKH output.
@@ -39,6 +43,8 @@ pub struct AuditInputRow {
 pub struct AuditEntry {
     pub target: String,
     pub detected_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contains_private_key_warning: bool,
     pub bip362: Bip362Classification,
 }
 
@@ -124,29 +130,42 @@ pub fn classify_single_target_with_bip360(
     spent_before: Option<bool>,
     bip360_active: bool,
 ) -> Result<AuditEntry, String> {
+    let contains_priv = contains_private_key_material(target);
+    let safe_target = redact_private_keys(target);
+
     if let Some(hex_str) = target
         .strip_prefix("script:")
         .or_else(|| target.strip_prefix("SCRIPT:"))
     {
         let cleaned = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
         let bytes = hex::decode(cleaned)
-            .map_err(|e| format!("invalid scriptPubKey hex '{target}': {e}"))?;
-        let bip362 = classify_script_pubkey_with_bip360(&bytes, spent_before, bip360_active);
+            .map_err(|e| format!("invalid scriptPubKey hex '{safe_target}': {e}"))?;
+        let mut bip362 = classify_script_pubkey_with_bip360(&bytes, spent_before, bip360_active);
+        if contains_priv {
+            bip362.evidence.push(
+                "SECURITY WARNING: input contained private key material and was redacted".into(),
+            );
+        }
         return Ok(AuditEntry {
-            target: target.to_string(),
+            target: safe_target,
             detected_type: format!("RawScript({}B)", bytes.len()),
+            contains_private_key_warning: contains_priv,
             bip362,
         });
     }
 
-    let address_type = detect_address_type(target);
+    let address_type = if contains_priv {
+        AddressType::Unknown
+    } else {
+        detect_address_type(target)
+    };
     let data_complete = spent_before.is_some();
     // Per BIP-362 (ref v0.9.0): a positive spend count alone establishes key
     // exposure for P2PKH/P2WPKH only, not for P2SH/P2WSH/P2MR.
     let public_key_exposed = address_type.exposes_pubkey_at_creation()
         || (address_type == AddressType::P2pkh && spent_before == Some(true));
     let analysis = AddressAnalysis {
-        address: target.to_string(),
+        address: safe_target.clone(),
         address_type,
         public_key_exposed,
         reuse_count: u32::from(spent_before == Some(true)),
@@ -157,15 +176,26 @@ pub fn classify_single_target_with_bip360(
         has_locked_defi_funds: false,
         data_complete,
     };
-    let bip362 = classify_address_analysis_with_bip360(&analysis, bip360_active);
+    let mut bip362 = classify_address_analysis_with_bip360(&analysis, bip360_active);
+    if contains_priv {
+        bip362.evidence.push(
+            "SECURITY WARNING: private key material detected in input and redacted; pass watch-only addresses or xpub descriptors instead".into(),
+        );
+    }
     Ok(AuditEntry {
-        target: target.to_string(),
+        target: safe_target,
         detected_type: format!("{address_type:?}"),
+        contains_private_key_warning: contains_priv,
         bip362,
     })
 }
 
 /// Audit a batch of offline rows and compute fee/vsize sweep estimates.
+///
+/// Performs in-batch cross-script public-key linkage (BIP-362 ref `v0.9.0`):
+/// if any row in the batch exposes a raw secp256k1 public key (P2PK or bare
+/// multisig), matching P2PKH/P2WPKH rows in the same batch are upgraded to
+/// `EXPOSED_AT_REST` even if marked `unspent`.
 ///
 /// # Errors
 /// Returns an error if any `script:` row has invalid hex.
@@ -173,13 +203,46 @@ pub fn run_offline_audit(
     rows: &[AuditInputRow],
     fee_rates: [u64; 3],
 ) -> Result<OfflineAuditReport, String> {
+    let mut batch_exposed_hashes: HashSet<[u8; 20]> = HashSet::new();
+    for row in rows {
+        let target = row.target.trim();
+        if let Some(hex_str) = target
+            .strip_prefix("script:")
+            .or_else(|| target.strip_prefix("SCRIPT:"))
+        {
+            let cleaned = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
+            if let Ok(bytes) = hex::decode(cleaned) {
+                batch_exposed_hashes.extend(exposed_pubkey_hash160s_from_script(&bytes));
+            }
+        } else if (target.len() == 66 || target.len() == 130)
+            && !contains_private_key_material(target)
+        {
+            if let Ok(bytes) = hex::decode(target) {
+                batch_exposed_hashes.extend(exposed_pubkey_hash160s_from_pubkey_bytes(&bytes));
+            }
+        }
+    }
+
     let mut entries = Vec::with_capacity(rows.len());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut exposed_at_rest_count = 0usize;
     let mut undetermined_count = 0usize;
 
     for row in rows {
-        let entry = classify_single_target(&row.target, row.spent_before)?;
+        let mut entry = classify_single_target(&row.target, row.spent_before)?;
+        let target_keyhash = row_keyhash(&row.target);
+        if let Some(kh) = target_keyhash {
+            if batch_exposed_hashes.contains(&kh)
+                && entry.bip362.class != Bip362ExposureClass::ExposedAtRest
+            {
+                entry.bip362.class = Bip362ExposureClass::ExposedAtRest;
+                entry.bip362.action_today = "Sweep funds to a fresh, never-spent P2WPKH/P2WSH output immediately; the underlying public key is already exposed in another output in this batch.";
+                entry.bip362.evidence.push(
+                    "cross-script key exposure: matching raw secp256k1 public key appears in another output in this batch (BIP-362 ref v0.9.0)"
+                        .into(),
+                );
+            }
+        }
         match entry.bip362.class {
             Bip362ExposureClass::ExposedAtRest => exposed_at_rest_count += 1,
             Bip362ExposureClass::Undetermined => undetermined_count += 1,
@@ -220,6 +283,20 @@ pub fn run_offline_audit(
         sweep_estimate,
         entries,
     })
+}
+
+fn row_keyhash(target: &str) -> Option<[u8; 20]> {
+    let trimmed = target.trim();
+    if let Some(hex_str) = trimmed
+        .strip_prefix("script:")
+        .or_else(|| trimmed.strip_prefix("SCRIPT:"))
+    {
+        let cleaned = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
+        let bytes = hex::decode(cleaned).ok()?;
+        return extract_keyhash_from_script(&bytes);
+    }
+    let spk = address_to_script_pubkey(trimmed)?;
+    extract_keyhash_from_script(&spk)
 }
 
 /// Render an [`OfflineAuditReport`] as a self-contained Markdown report.

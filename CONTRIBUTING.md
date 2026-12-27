@@ -4,7 +4,7 @@ Contributions, BIP-360/BIP-362 test vectors, bug reports, and security reviews a
 
 ## Development Requirements
 
-* Rust `1.85+` (edition 2024) with `rustfmt` and `clippy`.
+* Rust `1.86+` (edition 2024) with `rustfmt` and `clippy`.
 * Zero `unsafe` code (`#![deny(unsafe_code)]`).
 * All pull requests must pass:
   ```bash

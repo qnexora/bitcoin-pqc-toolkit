@@ -29,17 +29,21 @@ pub struct FeeRates {
 /// conservative constants, always keeping the tiers positive.
 #[must_use]
 pub fn parse_fee_estimates<S: BuildHasher>(estimates: &HashMap<String, f64, S>) -> FeeRates {
-    let get = |target: &str| estimates.get(target).copied().filter(|r| *r > 0.0);
+    let get = |target: &str| {
+        estimates
+            .get(target)
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    };
 
-    let priority = get("1").or_else(|| get("2")).unwrap_or(20.0);
-    let standard = get("6")
-        .or_else(|| get("3"))
-        .or_else(|| get("10"))
-        .unwrap_or(10.0);
-    let economy = get("144")
-        .or_else(|| get("504"))
-        .or_else(|| get("1008"))
-        .unwrap_or(1.0);
+    let economy_raw = get("144").or_else(|| get("504")).or_else(|| get("1008"));
+    let standard_raw = get("6").or_else(|| get("3")).or_else(|| get("10"));
+    let priority_raw = get("1").or_else(|| get("2"));
+
+    let economy_base = economy_raw.unwrap_or(1.0);
+    let standard = standard_raw.unwrap_or(10.0).max(economy_base);
+    let priority = priority_raw.unwrap_or(20.0).max(standard);
+    let economy = economy_base.min(standard);
 
     FeeRates {
         economy_sat_vb: economy,
@@ -90,6 +94,18 @@ mod tests {
         assert!((r.standard_sat_vb - 7.0).abs() < f64::EPSILON);
         // Priority/economy still produce positive, ordered defaults.
         assert!(r.priority_sat_vb >= r.standard_sat_vb);
+        assert!(r.economy_sat_vb > 0.0);
+    }
+
+    #[test]
+    fn sparse_high_standard_keeps_priority_monotonic() {
+        // Sparse feed with only a 6-block estimate of 50 sat/vB must never
+        // produce Priority (fallback 20) < Standard (50).
+        let sparse = HashMap::from([("6".to_string(), 50.0)]);
+        let r = parse_fee_estimates(&sparse);
+        assert!((r.standard_sat_vb - 50.0).abs() < f64::EPSILON);
+        assert!(r.priority_sat_vb >= r.standard_sat_vb);
+        assert!(r.economy_sat_vb <= r.standard_sat_vb);
         assert!(r.economy_sat_vb > 0.0);
     }
 

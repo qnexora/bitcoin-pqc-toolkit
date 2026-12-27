@@ -124,10 +124,41 @@ pub struct MigrationInput {
 /// and will be implemented when chain protocols are activated.
 #[must_use]
 pub fn generate_migration_plan(input: &MigrationInput) -> MigrationPlan {
-    let base_tx_fee = estimate_base_fee(&input.chain);
+    let (steps, btc_step_vsizes) = build_migration_steps(input);
+    let base_total: u64 = steps.iter().map(|s| s.estimated_cost).sum();
+    let (fee_options, fee_source) = build_fee_options(
+        &input.chain,
+        base_total,
+        &btc_step_vsizes,
+        input.fee_rates.as_ref(),
+    );
+    // The headline total tracks the Standard tier (matching the sum of steps).
+    let total_estimated_cost = fee_options
+        .iter()
+        .find(|o| o.tier == FeeTier::Standard)
+        .map_or(base_total, |o| o.total_estimated_cost);
 
-    // A small builder so each step reads as one statement, with step numbering
-    // and the source address kept consistent.
+    MigrationPlan {
+        source_addresses: vec![input.address.clone()],
+        chain: input.chain.clone(),
+        steps,
+        total_estimated_cost,
+        fee_options,
+        fee_source,
+        recommended_fee_tier: recommend_fee_tier(input.risk_level),
+        urgency: input.risk_level,
+        is_simulation: true,
+    }
+}
+
+fn build_migration_steps(input: &MigrationInput) -> (Vec<MigrationStep>, Vec<u64>) {
+    let base_tx_fee = estimate_base_fee(&input.chain);
+    let live_btc_rates = if input.chain == "BTC" {
+        input.fee_rates.as_ref()
+    } else {
+        None
+    };
+
     let mut steps: Vec<MigrationStep> = Vec::new();
     let mut step_num = 0u32;
     let mut add = |action, to_address, estimated_cost, risk_if_skipped, depends_on, description| {
@@ -160,11 +191,19 @@ pub fn generate_migration_plan(input: &MigrationInput) -> MigrationPlan {
 
     // 2: unlock any timelocked or protocol-locked Bitcoin positions before transfer.
     let mut unstake_step = None;
+    let mut btc_step_vsizes = Vec::new();
     if input.has_defi_positions {
+        let unlock_cost = live_btc_rates.map_or_else(
+            || base_tx_fee.saturating_mul(3),
+            |r| cost_from_vsize(BTC_UNLOCK_TX_VSIZE, r.standard_sat_vb),
+        );
+        if input.chain == "BTC" {
+            btc_step_vsizes.push(BTC_UNLOCK_TX_VSIZE);
+        }
         unstake_step = Some(add(
             MigrationAction::UnstakeDeFi,
             None,
-            base_tx_fee.saturating_mul(3),
+            unlock_cost,
             RiskLevel::High,
             vec![],
             "Unlock or close any timelocked/channel/vault positions before sweeping UTXOs.".into(),
@@ -176,7 +215,11 @@ pub fn generate_migration_plan(input: &MigrationInput) -> MigrationPlan {
     if let Some(u) = unstake_step {
         transfer_deps.push(u);
     }
-    let transfer_cost = if input.chain == "BTC" {
+    let transfer_cost = if let Some(r) = live_btc_rates {
+        btc_step_vsizes.push(BTC_MIGRATION_TX_VSIZE);
+        cost_from_vsize(BTC_MIGRATION_TX_VSIZE, r.standard_sat_vb)
+    } else if input.chain == "BTC" {
+        btc_step_vsizes.push(BTC_MIGRATION_TX_VSIZE);
         base_tx_fee.saturating_mul(10) // PQC signatures are ~50x larger
     } else {
         base_tx_fee.saturating_mul(2)
@@ -207,26 +250,7 @@ pub fn generate_migration_plan(input: &MigrationInput) -> MigrationPlan {
         );
     }
 
-    let base_total: u64 = steps.iter().map(|s| s.estimated_cost).sum();
-    let (fee_options, fee_source) =
-        build_fee_options(&input.chain, base_total, input.fee_rates.as_ref());
-    // The headline total tracks the Standard tier (== base_total when offline).
-    let total_estimated_cost = fee_options
-        .iter()
-        .find(|o| o.tier == FeeTier::Standard)
-        .map_or(base_total, |o| o.total_estimated_cost);
-
-    MigrationPlan {
-        source_addresses: vec![input.address.clone()],
-        chain: input.chain.clone(),
-        steps,
-        total_estimated_cost,
-        fee_options,
-        fee_source,
-        recommended_fee_tier: recommend_fee_tier(input.risk_level),
-        urgency: input.risk_level,
-        is_simulation: true,
-    }
+    (steps, btc_step_vsizes)
 }
 
 /// Representative virtual size (vbytes) of a single-input P2MR migration
@@ -234,25 +258,35 @@ pub fn generate_migration_plan(input: &MigrationInput) -> MigrationPlan {
 /// It is an estimate, not the exact size for any particular UTXO set.
 const BTC_MIGRATION_TX_VSIZE: u64 = 1300;
 
-/// Turn a sat/vB rate into a total fee for a representative migration tx.
+/// Representative virtual size (vbytes) of an unlock/close transaction for a
+/// timelocked/channel/vault position prior to the P2MR sweep.
+const BTC_UNLOCK_TX_VSIZE: u64 = 390;
+
+/// Turn a sat/vB rate into a total fee for a representative vsize.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn cost_from_rate(rate_sat_vb: f64) -> u64 {
-    (rate_sat_vb * BTC_MIGRATION_TX_VSIZE as f64)
-        .round()
-        .max(0.0) as u64
+fn cost_from_vsize(vsize: u64, rate_sat_vb: f64) -> u64 {
+    (rate_sat_vb * vsize as f64).round().max(0.0) as u64
+}
+
+fn sum_step_costs(vsizes: &[u64], rate_sat_vb: f64) -> u64 {
+    vsizes.iter().fold(0u64, |acc, &v| {
+        acc.saturating_add(cost_from_vsize(v, rate_sat_vb))
+    })
 }
 
 /// Build the three fee tiers and report their provenance.
 ///
-/// BTC with live mempool rates → real sat/vB × representative vsize; otherwise
-/// an offline multiplier heuristic on the base estimate.
+/// BTC with live mempool rates → sum of per-step rounded fees (keeping tier
+/// totals strictly equal to the sum of step estimates even for fractional
+/// sat/vB rates); otherwise an offline multiplier heuristic on the base estimate.
 fn build_fee_options(
     chain: &str,
     base_total: u64,
+    btc_step_vsizes: &[u64],
     rates: Option<&FeeRates>,
 ) -> (Vec<FeeOption>, FeeSource) {
     if chain == "BTC" {
@@ -260,19 +294,19 @@ fn build_fee_options(
             let opts = vec![
                 FeeOption {
                     tier: FeeTier::Economy,
-                    total_estimated_cost: cost_from_rate(r.economy_sat_vb),
+                    total_estimated_cost: sum_step_costs(btc_step_vsizes, r.economy_sat_vb),
                     fee_rate_sat_vb: Some(r.economy_sat_vb),
                     description: "Economy — lowest fee; confirmation may take longer.".into(),
                 },
                 FeeOption {
                     tier: FeeTier::Standard,
-                    total_estimated_cost: cost_from_rate(r.standard_sat_vb),
+                    total_estimated_cost: sum_step_costs(btc_step_vsizes, r.standard_sat_vb),
                     fee_rate_sat_vb: Some(r.standard_sat_vb),
                     description: "Standard — typical fee and confirmation time.".into(),
                 },
                 FeeOption {
                     tier: FeeTier::Priority,
-                    total_estimated_cost: cost_from_rate(r.priority_sat_vb),
+                    total_estimated_cost: sum_step_costs(btc_step_vsizes, r.priority_sat_vb),
                     fee_rate_sat_vb: Some(r.priority_sat_vb),
                     description: "Priority — higher fee for faster confirmation.".into(),
                 },
@@ -625,6 +659,30 @@ mod tests {
             plan.total_estimated_cost,
             opt(&plan, FeeTier::Standard).total_estimated_cost
         );
+    }
+
+    #[test]
+    fn live_fee_rates_include_unlock_step_and_match_step_sum() {
+        let mut input = btc_locked_critical_input();
+        input.fee_rates = Some(sample_rates());
+        let plan = generate_migration_plan(&input);
+
+        let step_sum: u64 = plan.steps.iter().map(|s| s.estimated_cost).sum();
+        assert_eq!(plan.total_estimated_cost, step_sum);
+        assert_eq!(plan.total_estimated_cost, 16_900); // (390 + 1300) * 10 sat/vB
+        assert_eq!(opt(&plan, FeeTier::Economy).total_estimated_cost, 1_690);
+        assert_eq!(opt(&plan, FeeTier::Priority).total_estimated_cost, 84_500);
+
+        // Fractional fee rate (1.001 sat/vB) must also keep headline total == sum of rounded steps.
+        input.fee_rates = Some(crate::fee::FeeRates {
+            economy_sat_vb: 1.0,
+            standard_sat_vb: 1.001,
+            priority_sat_vb: 2.0,
+        });
+        let frac_plan = generate_migration_plan(&input);
+        let frac_sum: u64 = frac_plan.steps.iter().map(|s| s.estimated_cost).sum();
+        assert_eq!(frac_plan.total_estimated_cost, frac_sum);
+        assert_eq!(frac_plan.total_estimated_cost, 1_691);
     }
 
     #[test]

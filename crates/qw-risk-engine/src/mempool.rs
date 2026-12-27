@@ -129,13 +129,28 @@ impl MempoolMonitor {
     }
 
     /// Process a new mempool transaction and return any detected anomalies.
+    ///
+    /// Evicts expired history entries and deduplicates repeated notifications
+    /// of the same `txid` for an address so duplicate mempool events do not
+    /// trigger false competing-transaction alerts.
     pub fn process_transaction(&mut self, tx: &MempoolTransaction) -> Vec<AnomalyAlert> {
         if tx.value < self.config.min_value_threshold {
             return vec![];
         }
 
-        let mut alerts = Vec::new();
         let now = Instant::now();
+        self.prune_expired(now);
+
+        // Ignore duplicate notifications of an already-recorded txid for this address.
+        if self
+            .address_history
+            .get(&tx.from)
+            .is_some_and(|entries| entries.iter().any(|(seen_id, _)| seen_id == &tx.txid))
+        {
+            return vec![];
+        }
+
+        let mut alerts = Vec::new();
 
         // Check 1: Competing transactions (same address, short window)
         if let Some(alert) = self.check_competing_tx(tx, now) {
@@ -166,6 +181,15 @@ impl MempoolMonitor {
         alerts
     }
 
+    /// Evict expired history entries older than the active retention window.
+    fn prune_expired(&mut self, now: Instant) {
+        let retention = Duration::from_secs(self.config.competing_tx_window_secs.max(60));
+        self.address_history.retain(|_, entries| {
+            entries.retain(|(_, ts)| now.duration_since(*ts) < retention);
+            !entries.is_empty()
+        });
+    }
+
     fn check_competing_tx(&self, tx: &MempoolTransaction, now: Instant) -> Option<AnomalyAlert> {
         let window = Duration::from_secs(self.config.competing_tx_window_secs);
         let history = self.address_history.get(&tx.from)?;
@@ -189,8 +213,9 @@ impl MempoolMonitor {
                 address: tx.from.clone(),
                 related_txids: related,
                 description: format!(
-                    "Multiple transactions from {} within {} seconds. \
-                     Possible double-spend or quantum attack attempt.",
+                    "Multiple distinct transactions from {} observed within {} seconds \
+                     (same-address activity; verify spent input outpoints to confirm any \
+                     double-spend or RBF conflict).",
                     tx.from, self.config.competing_tx_window_secs
                 ),
                 detected_at_ms: tx.first_seen_ms,
@@ -314,6 +339,34 @@ mod tests {
         assert_eq!(alerts2.len(), 1);
         assert_eq!(alerts2[0].anomaly_type, AnomalyType::CompetingTransaction);
         assert_eq!(alerts2[0].severity, 80);
+    }
+
+    #[test]
+    fn duplicate_txid_is_deduplicated_without_false_alert() {
+        let mut monitor = MempoolMonitor::new(MempoolMonitorConfig::default());
+        let addr = "1DuplicateAddr";
+
+        let tx1 = make_tx("tx_same", addr, 1_000_000, 10);
+        assert!(monitor.process_transaction(&tx1).is_empty());
+        assert!(monitor.process_transaction(&tx1).is_empty());
+        assert_eq!(monitor.get_address_activity_count(addr), 1);
+    }
+
+    #[test]
+    fn expired_history_entries_are_pruned() {
+        let mut monitor = MempoolMonitor::new(MempoolMonitorConfig::default());
+        let old_ts = Instant::now()
+            .checked_sub(Duration::from_secs(700))
+            .unwrap_or_else(Instant::now);
+        monitor
+            .address_history
+            .insert("1OldAddr".into(), vec![("tx_old".into(), old_ts)]);
+
+        let tx_new = make_tx("tx_fresh", "1FreshAddr", 1_000_000, 10);
+        monitor.process_transaction(&tx_new);
+
+        assert_eq!(monitor.get_address_activity_count("1OldAddr"), 0);
+        assert_eq!(monitor.get_address_activity_count("1FreshAddr"), 1);
     }
 
     // ── Dormant address activation ──────────────────────────────────

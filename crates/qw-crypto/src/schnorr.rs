@@ -4,6 +4,7 @@
 //! `<x-only pubkey> OP_CHECKSIG`, and in tapscript (BIP-342) `OP_CHECKSIG`
 //! verifies BIP-340 Schnorr signatures — not ECDSA.
 
+use k256::PublicKey as Secp256k1PublicKey;
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroize;
@@ -59,6 +60,46 @@ pub fn schnorr_verify_prehash(
         return false;
     };
     verifying_key.verify_raw(msg32, &sig).is_ok()
+}
+
+/// Validate a 33-byte compressed SEC1 secp256k1 public key on the curve and
+/// return its 32-byte BIP-340 x-only representation.
+///
+/// # Errors
+/// Returns `CryptoError::InvalidKeyMaterial` if the slice is not a valid
+/// 33-byte compressed on-curve secp256k1 point.
+pub fn validate_compressed_secp256k1_pubkey(compressed: &[u8]) -> Result<[u8; 32], CryptoError> {
+    if compressed.len() != 33 {
+        return Err(CryptoError::InvalidKeyMaterial(format!(
+            "expected 33-byte compressed secp256k1 public key, got {}",
+            compressed.len()
+        )));
+    }
+    if compressed[0] != 0x02 && compressed[0] != 0x03 {
+        return Err(CryptoError::InvalidKeyMaterial(format!(
+            "invalid compressed secp256k1 public key prefix: {:#04x}",
+            compressed[0]
+        )));
+    }
+    Secp256k1PublicKey::from_sec1_bytes(compressed).map_err(|e| {
+        CryptoError::InvalidKeyMaterial(format!("invalid secp256k1 curve point: {e}"))
+    })?;
+    let mut xonly = [0u8; 32];
+    xonly.copy_from_slice(&compressed[1..33]);
+    Ok(xonly)
+}
+
+/// Derive the 32-byte BIP-340 x-only secp256k1 public key corresponding to
+/// `secret_key` (`EcdsaSecp256k1` or the ECDSA component of `HybridEcdsaMlDsa65`).
+///
+/// # Errors
+/// Returns `CryptoError::InvalidKeyMaterial` if the key is unsupported or not
+/// a valid secp256k1 scalar.
+pub fn derive_xonly_pubkey(secret_key: &SecretKey) -> Result<[u8; 32], CryptoError> {
+    let sk_bytes = secp256k1_secret_bytes(secret_key)?;
+    let signing_key = SigningKey::from_bytes(sk_bytes)
+        .map_err(|e| CryptoError::InvalidKeyMaterial(format!("invalid secp256k1 secret: {e}")))?;
+    Ok(signing_key.verifying_key().to_bytes().into())
 }
 
 /// Extract the 32-byte secp256k1 secret scalar from a supported secret key.

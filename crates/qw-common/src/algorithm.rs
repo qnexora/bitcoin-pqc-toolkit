@@ -62,9 +62,9 @@ impl Algorithm {
         match self {
             Self::EcdsaSecp256k1 | Self::Ed25519 => None,
             Self::MlDsa44 => Some(2),
-            Self::MlDsa65 | Self::FnDsa512 | Self::HybridEcdsaMlDsa65 => Some(3),
+            Self::MlDsa65 | Self::HybridEcdsaMlDsa65 => Some(3),
             Self::MlDsa87 | Self::FnDsa1024 | Self::SlhDsaSha2256s => Some(5),
-            Self::SlhDsaSha2128s => Some(1),
+            Self::FnDsa512 | Self::SlhDsaSha2128s => Some(1),
         }
     }
 }
@@ -117,6 +117,7 @@ mod tests {
     #[test]
     fn nist_security_levels_correct() {
         assert_eq!(Algorithm::EcdsaSecp256k1.nist_security_level(), None);
+        assert_eq!(Algorithm::FnDsa512.nist_security_level(), Some(1));
         assert_eq!(Algorithm::MlDsa44.nist_security_level(), Some(2));
         assert_eq!(Algorithm::MlDsa65.nist_security_level(), Some(3));
         assert_eq!(Algorithm::MlDsa87.nist_security_level(), Some(5));

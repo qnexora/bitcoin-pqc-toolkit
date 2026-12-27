@@ -26,9 +26,9 @@ use crate::audit::{
 };
 use crate::bench::{render_benchmark_markdown, run_benchmarks};
 use crate::descriptor::{
-    DescriptorInputRow, audit_descriptors, audit_single_descriptor, looks_like_descriptor,
-    looks_like_descriptor_file, looks_like_listdescriptors_json, parse_descriptor_lines,
-    parse_listdescriptors_json, render_descriptor_audit_markdown,
+    DescriptorInputRow, audit_descriptors, audit_single_descriptor_with_bip360,
+    looks_like_descriptor, looks_like_descriptor_file, looks_like_listdescriptors_json,
+    parse_descriptor_lines, parse_listdescriptors_json, render_descriptor_audit_markdown,
 };
 use crate::utxo::{
     audit_listunspent, looks_like_listunspent_json, parse_listunspent_json,
@@ -60,7 +60,7 @@ pub fn run<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
         return Ok(());
     };
 
-    match cmd {
+    let res = match cmd {
         "help" | "-h" | "--help" => {
             writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
             Ok(())
@@ -76,7 +76,8 @@ pub fn run<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
         other => Err(format!(
             "unknown subcommand '{other}'. Run `qw-btc-cli help` for usage."
         )),
-    }
+    };
+    res.map_err(|e| crate::descriptor::redact_private_keys(&e))
 }
 
 fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
@@ -84,54 +85,51 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
         return Err("missing target: usage `qw-btc-cli classify <address|script:<hex>> [--spent|--unspent] [--json]`".into());
     };
 
-    let mut spent_before = None;
+    let mut seen_spent = false;
+    let mut seen_unspent = false;
     let mut bip360_active = false;
     let mut as_json = false;
     for flag in &args[1..] {
         match flag.as_str() {
-            "--spent" => spent_before = Some(true),
-            "--unspent" => spent_before = Some(false),
+            "--spent" => seen_spent = true,
+            "--unspent" => seen_unspent = true,
             "--bip360-active" => bip360_active = true,
             "--json" => as_json = true,
             other => return Err(format!("unknown flag '{other}' for classify")),
         }
     }
+    if seen_spent && seen_unspent {
+        return Err("conflicting flags: cannot combine --spent and --unspent".into());
+    }
+    let spent_before = if seen_spent {
+        Some(true)
+    } else if seen_unspent {
+        Some(false)
+    } else {
+        None
+    };
 
     if looks_like_descriptor(target) {
-        let audited = audit_single_descriptor(&DescriptorInputRow {
-            descriptor: target.clone(),
-            active: None,
-            internal: None,
-            spent_before,
-        })?;
+        let audited = audit_single_descriptor_with_bip360(
+            &DescriptorInputRow {
+                descriptor: target.clone(),
+                active: None,
+                internal: None,
+                spent_before,
+            },
+            bip360_active,
+        )?;
         if as_json {
             let s = serde_json::to_string_pretty(&audited).map_err(|e| e.to_string())?;
             writeln!(out, "{s}").map_err(|e| e.to_string())?;
         } else {
-            writeln!(out, "Target:        {}", audited.descriptor_redacted)
-                .map_err(|e| e.to_string())?;
-            writeln!(
+            write_classify_text(
                 out,
-                "Detected type: Descriptor({})",
-                audited.descriptor_kind
-            )
-            .map_err(|e| e.to_string())?;
-            writeln!(out, "BIP-362 class: {}", audited.bip362.class).map_err(|e| e.to_string())?;
-            writeln!(
-                out,
-                "Action key:    {}",
-                audited.bip362.class.recommended_action_key()
-            )
-            .map_err(|e| e.to_string())?;
-            writeln!(out, "Spec version:  {}", audited.bip362.spec_version)
-                .map_err(|e| e.to_string())?;
-            writeln!(out, "Action today:  {}", audited.bip362.action_today)
-                .map_err(|e| e.to_string())?;
-            writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
-            for ev in &audited.bip362.evidence {
-                writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
-            }
-            writeln!(out, "{BIP362_OUT_OF_BAND_NOTICE}").map_err(|e| e.to_string())?;
+                &audited.descriptor_redacted,
+                &format!("Descriptor({})", audited.descriptor_kind),
+                audited.contains_private_key_warning,
+                &audited.bip362,
+            )?;
         }
         return Ok(());
     }
@@ -141,23 +139,47 @@ fn cmd_classify<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
         let s = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
         writeln!(out, "{s}").map_err(|e| e.to_string())?;
     } else {
-        writeln!(out, "Target:        {}", entry.target).map_err(|e| e.to_string())?;
-        writeln!(out, "Detected type: {}", entry.detected_type).map_err(|e| e.to_string())?;
-        writeln!(out, "BIP-362 class: {}", entry.bip362.class).map_err(|e| e.to_string())?;
+        write_classify_text(
+            out,
+            &entry.target,
+            &entry.detected_type,
+            entry.contains_private_key_warning,
+            &entry.bip362,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_classify_text<W: Write>(
+    out: &mut W,
+    target: &str,
+    detected_type: &str,
+    has_priv_warning: bool,
+    bip362: &qw_risk_engine::bip362::Bip362Classification,
+) -> Result<(), String> {
+    writeln!(out, "Target:        {target}").map_err(|e| e.to_string())?;
+    if has_priv_warning {
         writeln!(
             out,
-            "Action key:    {}",
-            entry.bip362.class.recommended_action_key()
+            "Warning:       PRIVATE KEY MATERIAL DETECTED AND REDACTED (export watch-only xpub/address instead)"
         )
         .map_err(|e| e.to_string())?;
-        writeln!(out, "Spec version:  {}", entry.bip362.spec_version).map_err(|e| e.to_string())?;
-        writeln!(out, "Action today:  {}", entry.bip362.action_today).map_err(|e| e.to_string())?;
-        writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
-        for ev in &entry.bip362.evidence {
-            writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
-        }
-        writeln!(out, "{BIP362_OUT_OF_BAND_NOTICE}").map_err(|e| e.to_string())?;
     }
+    writeln!(out, "Detected type: {detected_type}").map_err(|e| e.to_string())?;
+    writeln!(out, "BIP-362 class: {}", bip362.class).map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "Action key:    {}",
+        bip362.class.recommended_action_key()
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(out, "Spec version:  {}", bip362.spec_version).map_err(|e| e.to_string())?;
+    writeln!(out, "Action today:  {}", bip362.action_today).map_err(|e| e.to_string())?;
+    writeln!(out, "Evidence:").map_err(|e| e.to_string())?;
+    for ev in &bip362.evidence {
+        writeln!(out, "  - {ev}").map_err(|e| e.to_string())?;
+    }
+    writeln!(out, "{BIP362_OUT_OF_BAND_NOTICE}").map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -489,6 +511,77 @@ bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4
         let md = render_audit_markdown(&report);
         assert!(md.contains("EXPOSED_AT_REST"), "{md}");
         assert!(md.contains("UNDETERMINED"), "{md}");
+    }
+
+    #[test]
+    fn csv_audit_upgrades_unspent_p2wpkh_when_matching_p2pk_in_same_batch() {
+        let csv = "\
+script:210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac,unspent
+bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4,unspent
+";
+        let rows = parse_inventory(csv);
+        let report = run_offline_audit(&rows, [5, 20, 50]).unwrap();
+        assert_eq!(report.sweep_estimate.exposed_at_rest_count, 2);
+        assert_eq!(
+            report.entries[1].bip362.class,
+            qw_risk_engine::bip362::Bip362ExposureClass::ExposedAtRest
+        );
+    }
+
+    #[test]
+    fn classify_rejects_conflicting_spent_and_unspent_flags() {
+        let err = run_str(&[
+            "classify",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "--spent",
+            "--unspent",
+        ])
+        .unwrap_err();
+        assert!(err.contains("conflicting flags"), "{err}");
+    }
+
+    #[test]
+    fn classify_redacts_unknown_descriptor_and_wif_across_formats() {
+        let out_text = run_str(&["classify", "rawtr(xprvDummyNonSecret)"]).unwrap();
+        assert!(!out_text.contains("xprvDummyNonSecret"), "{out_text}");
+        assert!(out_text.contains("<REDACTED_EXT_PRIVKEY>"), "{out_text}");
+
+        let out_json = run_str(&["classify", "rawtr(xprvDummyNonSecret)", "--json"]).unwrap();
+        assert!(!out_json.contains("xprvDummyNonSecret"), "{out_json}");
+        assert!(out_json.contains("<REDACTED_EXT_PRIVKEY>"), "{out_json}");
+
+        // Public BIP-380 WIF test vector
+        let wif = "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1";
+        let out_wif = run_str(&["classify", &format!("pkh({wif})"), "--json"]).unwrap();
+        assert!(!out_wif.contains(wif), "{out_wif}");
+        assert!(out_wif.contains("<REDACTED_WIF_PRIVKEY>"), "{out_wif}");
+        assert!(
+            out_wif.contains("\"contains_private_key_warning\": true"),
+            "{out_wif}"
+        );
+    }
+
+    #[test]
+    fn classify_raw_p2mr_descriptor_matches_script_path_with_bip360_active() {
+        let hex_script = format!("5220{}", "11".repeat(32));
+        let script_out = run_str(&[
+            "classify",
+            &format!("script:{hex_script}"),
+            "--unspent",
+            "--bip360-active",
+            "--json",
+        ])
+        .unwrap();
+        let raw_out = run_str(&[
+            "classify",
+            &format!("raw({hex_script})"),
+            "--unspent",
+            "--bip360-active",
+            "--json",
+        ])
+        .unwrap();
+        assert!(script_out.contains("\"EXPOSED_ON_SPEND\""), "{script_out}");
+        assert!(raw_out.contains("\"EXPOSED_ON_SPEND\""), "{raw_out}");
     }
 
     #[test]

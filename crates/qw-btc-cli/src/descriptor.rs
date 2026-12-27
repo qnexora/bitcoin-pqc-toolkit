@@ -11,12 +11,15 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use qw_risk_engine::analyzer::{
+    is_valid_bitcoin_wif, is_valid_secp256k1_pubkey_bytes, validate_bip32_extended_key,
+};
 use qw_risk_engine::bip362::{
     BIP362_OUT_OF_BAND_NOTICE, BIP362_SPEC_REF, Bip362Classification, Bip362ExposureClass,
-    classify_script_pubkey,
+    classify_script_pubkey_with_bip360,
 };
 
-use crate::audit::classify_single_target;
+use crate::audit::classify_single_target_with_bip360;
 
 /// BIP-380 input character set (95 printable ASCII characters).
 const INPUT_CHARSET: &str = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ ";
@@ -201,7 +204,8 @@ pub fn parse_listdescriptors_json(
             spent_before: None,
         })
         .collect();
-    Ok((parsed.wallet_name, rows))
+    let safe_wallet_name = parsed.wallet_name.map(|w| redact_private_keys(&w));
+    Ok((safe_wallet_name, rows))
 }
 
 /// Parse a plain-text newline-delimited list of output descriptors.
@@ -220,23 +224,40 @@ pub fn parse_descriptor_lines(input: &str) -> Vec<DescriptorInputRow> {
         .collect()
 }
 
-/// Audit a single output descriptor offline under BIP-362 (ref `v0.9.0`).
+/// Audit a single output descriptor offline under BIP-362 (ref `v0.9.0`)
+/// assuming `bip360_active = false`.
 ///
 /// # Errors
-/// Returns an error if a supplied `#checksum` does not match BIP-380 or if
-/// descriptor parentheses are unbalanced.
+/// Returns an error if a supplied `#checksum` does not match BIP-380, if
+/// descriptor parentheses are unbalanced, or if syntax/key validation fails.
 pub fn audit_single_descriptor(row: &DescriptorInputRow) -> Result<AuditedDescriptor, String> {
+    audit_single_descriptor_with_bip360(row, false)
+}
+
+/// Audit a single output descriptor offline under BIP-362 (ref `v0.9.0`) with
+/// an explicit `bip360_active` consensus flag for `raw(...)` and `addr(...)`
+/// `SegWit` v2 outputs.
+///
+/// # Errors
+/// Returns an error if a supplied `#checksum` does not match BIP-380, if
+/// descriptor parentheses are unbalanced, or if syntax/key validation fails.
+pub fn audit_single_descriptor_with_bip360(
+    row: &DescriptorInputRow,
+    bip360_active: bool,
+) -> Result<AuditedDescriptor, String> {
     let raw = row.descriptor.trim();
     let contains_priv = contains_private_key_material(raw);
     let redacted = redact_private_keys(raw);
 
-    let (body, has_checksum, checksum_verified) = split_and_verify_checksum(raw)?;
+    let (body, has_checksum, checksum_verified) =
+        split_and_verify_checksum(raw).map_err(|e| redact_private_keys(&e))?;
     if !parentheses_balanced(body) {
         return Err(format!("unbalanced parentheses in descriptor '{redacted}'"));
     }
 
     let is_ranged = body.contains("/*");
-    let (kind, bip362) = classify_descriptor_body(body, row.spent_before, is_ranged)?;
+    let (kind, bip362) = classify_descriptor_body(body, row.spent_before, is_ranged, bip360_active)
+        .map_err(|e| redact_private_keys(&e))?;
 
     Ok(AuditedDescriptor {
         descriptor_redacted: redacted,
@@ -263,6 +284,12 @@ pub fn audit_descriptors(
     let mut audited = Vec::with_capacity(rows.len());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut priv_warnings = 0usize;
+    let safe_wallet_name = wallet_name.map(|w| {
+        if contains_private_key_material(&w) {
+            priv_warnings += 1;
+        }
+        redact_private_keys(&w)
+    });
 
     for row in rows {
         let entry = audit_single_descriptor(row)?;
@@ -278,7 +305,7 @@ pub fn audit_descriptors(
     Ok(DescriptorAuditReport {
         spec_version: BIP362_SPEC_REF,
         input_format,
-        wallet_name,
+        wallet_name: safe_wallet_name,
         total_descriptors: audited.len(),
         private_key_warnings: priv_warnings,
         counts_by_class: counts,
@@ -300,7 +327,7 @@ pub fn render_descriptor_audit_markdown(report: &DescriptorAuditReport) -> Strin
     if report.private_key_warnings > 0 {
         let _ = writeln!(
             md,
-            "- **SECURITY WARNING:** {} descriptor(s) contained private key material (`xprv`/`tprv`) and were redacted below. Export watch-only descriptors (`xpub`/`tpub`) for auditing.",
+            "- **SECURITY WARNING:** {} descriptor(s) contained private key material (`xprv`/`tprv`/WIF) and were redacted below. Export watch-only descriptors (`xpub`/`tpub`) for auditing.",
             report.private_key_warnings
         );
     }
@@ -372,34 +399,85 @@ fn parentheses_balanced(s: &str) -> bool {
     depth == 0
 }
 
-fn contains_private_key_material(s: &str) -> bool {
-    s.contains("xprv") || s.contains("tprv") || s.contains("yprv") || s.contains("zprv")
+const EXT_PRIV_PREFIXES: &[&str] = &[
+    "xprv", "tprv", "yprv", "zprv", "Yprv", "Zprv", "uprv", "vprv",
+];
+
+const EXT_PUB_PREFIXES: &[&str] = &[
+    "xpub", "tpub", "ypub", "zpub", "Ypub", "Zpub", "upub", "vpub",
+];
+
+fn is_ext_priv_token(token: &str) -> bool {
+    EXT_PRIV_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
 }
 
-fn redact_private_keys(s: &str) -> String {
+/// Returns `true` if `s` contains any Bitcoin extended private key
+/// (`xprv`/`tprv`/`yprv`/`zprv`/`Yprv`/`Zprv`/`uprv`/`vprv`) or valid
+/// `Base58Check` WIF private key.
+#[must_use]
+pub fn contains_private_key_material(s: &str) -> bool {
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_ascii_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(tok_start) = start.take() {
+            let tok = &s[tok_start..idx];
+            if is_ext_priv_token(tok) || is_valid_bitcoin_wif(tok) {
+                return true;
+            }
+        }
+    }
+    if let Some(tok_start) = start {
+        let tok = &s[tok_start..];
+        if is_ext_priv_token(tok) || is_valid_bitcoin_wif(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Redact all Bitcoin extended private keys and `Base58Check` WIF private keys
+/// anywhere in `s`, replacing them with `<REDACTED_EXT_PRIVKEY>` or
+/// `<REDACTED_WIF_PRIVKEY>`.
+#[must_use]
+pub fn redact_private_keys(s: &str) -> String {
     if !contains_private_key_material(s) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while !rest.is_empty() {
-        let next_match = ["xprv", "tprv", "yprv", "zprv"]
-            .iter()
-            .filter_map(|p| rest.find(p))
-            .min();
-        let Some(idx) = next_match else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx..];
-        let key_len = after
-            .find(|c: char| !c.is_ascii_alphanumeric())
-            .unwrap_or(after.len());
-        out.push_str("<REDACTED_EXT_PRIVKEY>");
-        rest = &after[key_len..];
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_ascii_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else {
+            if let Some(tok_start) = start.take() {
+                let tok = &s[tok_start..idx];
+                push_redacted_token(&mut out, tok);
+            }
+            out.push(ch);
+        }
+    }
+    if let Some(tok_start) = start {
+        let tok = &s[tok_start..];
+        push_redacted_token(&mut out, tok);
     }
     out
+}
+
+fn push_redacted_token(out: &mut String, tok: &str) {
+    if is_ext_priv_token(tok) {
+        out.push_str("<REDACTED_EXT_PRIVKEY>");
+    } else if is_valid_bitcoin_wif(tok) {
+        out.push_str("<REDACTED_WIF_PRIVKEY>");
+    } else {
+        out.push_str(tok);
+    }
 }
 
 fn unwrap_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
@@ -407,85 +485,206 @@ fn unwrap_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     Some(inner)
 }
 
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+const MAX_BIP32_CHILD_INDEX: u32 = 0x7FFF_FFFF; // 2^31 - 1
+
+fn parse_derivation_step(
+    step: &str,
+    allow_hardened: bool,
+    allow_wildcard: bool,
+) -> Result<(), String> {
+    if step.is_empty() {
+        return Err("empty derivation step in descriptor".into());
+    }
+    let (core, is_hardened) = if let Some(s) = step.strip_suffix('\'') {
+        (s, true)
+    } else if let Some(s) = step.strip_suffix('h') {
+        (s, true)
+    } else if let Some(s) = step.strip_suffix('H') {
+        (s, true)
+    } else {
+        (step, false)
+    };
+    if is_hardened && !allow_hardened {
+        return Err("hardened derivation step is not allowed on a public extended key".into());
+    }
+    if core == "*" {
+        if allow_wildcard {
+            return Ok(());
+        }
+        return Err(
+            "wildcard '*' is only permitted as the final derivation step of an extended key".into(),
+        );
+    }
+    if core.is_empty() || !core.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid derivation index in descriptor".into());
+    }
+    let idx: u32 = core
+        .parse()
+        .map_err(|_| "derivation index overflows u32 in descriptor".to_string())?;
+    if idx > MAX_BIP32_CHILD_INDEX {
+        return Err("derivation index exceeds BIP-32 maximum (2^31 - 1)".into());
+    }
+    Ok(())
+}
+
+fn validate_key_origin(origin: &str) -> Result<(), String> {
+    if origin.contains('[') || origin.contains(']') {
+        return Err("nested brackets in key origin".into());
+    }
+    let mut parts = origin.split('/');
+    let Some(fingerprint) = parts.next() else {
+        return Err("missing master key fingerprint in key origin".into());
+    };
+    if fingerprint.len() != 8 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid key origin fingerprint (expected 8 hex characters)".into());
+    }
+    for step in parts {
+        parse_derivation_step(step, true, false)?;
+    }
+    Ok(())
+}
+
+fn validate_key_expression(expr: &str, allow_xonly: bool) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("empty key expression in descriptor".into());
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("whitespace is not permitted inside a BIP-380 key expression".into());
+    }
+
+    // Strip and strictly validate optional BIP-380 key origin prefix `[fingerprint/path]`.
+    let after_origin = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((origin, key_part)) = rest.split_once(']') else {
+            return Err("unclosed key origin '[' in descriptor".into());
+        };
+        validate_key_origin(origin)?;
+        key_part
+    } else {
+        if trimmed.contains('[') || trimmed.contains(']') {
+            return Err("unexpected key origin bracket in descriptor".into());
+        }
+        trimmed
+    };
+
+    if after_origin.is_empty() || after_origin.starts_with('/') {
+        return Err("empty key body in descriptor".into());
+    }
+
+    let mut path_iter = after_origin.split('/');
+    let key_core = path_iter.next().unwrap_or("");
+    let deriv_steps: Vec<&str> = path_iter.collect();
+
+    if EXT_PUB_PREFIXES.iter().any(|p| key_core.starts_with(p))
+        || EXT_PRIV_PREFIXES.iter().any(|p| key_core.starts_with(p))
+    {
+        let Some(is_private) = validate_bip32_extended_key(key_core) else {
+            return Err("malformed BIP-32 extended key in descriptor".into());
+        };
+        for (idx, step) in deriv_steps.iter().enumerate() {
+            let is_last = idx + 1 == deriv_steps.len();
+            parse_derivation_step(step, is_private, is_last)?;
+        }
+        return Ok(());
+    }
+
+    // Non-extended keys (WIF or raw hex pubkeys) MUST NOT carry a derivation path.
+    if !deriv_steps.is_empty() {
+        return Err("derivation path is only permitted on BIP-32 extended keys".into());
+    }
+
+    if is_valid_bitcoin_wif(key_core) {
+        return Ok(());
+    }
+
+    if key_core.len() == 66 || key_core.len() == 130 || (allow_xonly && key_core.len() == 64) {
+        if let Ok(bytes) = hex::decode(key_core) {
+            if is_valid_secp256k1_pubkey_bytes(&bytes, allow_xonly) {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(format!(
+        "invalid key expression '{}' in descriptor",
+        redact_private_keys(key_core)
+    ))
+}
+
+fn validate_multisig_args(kind: &str, inner: &str) -> Result<(), String> {
+    let args = split_top_level_args(inner);
+    if args.len() < 2 {
+        return Err(format!(
+            "{kind}(...) requires a threshold and at least one key"
+        ));
+    }
+    let threshold = args[0].parse::<usize>().map_err(|_| {
+        format!(
+            "invalid {kind}(...) threshold '{}'",
+            redact_private_keys(args[0])
+        )
+    })?;
+    let key_count = args.len() - 1;
+    if threshold == 0 || threshold > key_count {
+        return Err(format!(
+            "invalid {kind}(...) threshold {threshold} for {key_count} key(s)"
+        ));
+    }
+    for key in &args[1..] {
+        validate_key_expression(key, false)?;
+    }
+    Ok(())
+}
+
 fn classify_descriptor_body(
     body: &str,
     spent_before: Option<bool>,
     is_ranged: bool,
+    bip360_active: bool,
 ) -> Result<(String, Bip362Classification), String> {
     if let Some(hex_str) = unwrap_call(body, "raw") {
-        let bytes = hex::decode(hex_str.trim())
+        let cleaned = hex_str.trim();
+        if cleaned.is_empty() {
+            return Err("empty raw() descriptor".into());
+        }
+        let bytes = hex::decode(cleaned)
             .map_err(|e| format!("invalid hex inside raw(...) descriptor: {e}"))?;
-        return Ok(("raw".into(), classify_script_pubkey(&bytes, spent_before)));
+        return Ok((
+            "raw".into(),
+            classify_script_pubkey_with_bip360(&bytes, spent_before, bip360_active),
+        ));
     }
     if let Some(addr) = unwrap_call(body, "addr") {
-        let entry = classify_single_target(addr.trim(), spent_before)?;
+        let cleaned = addr.trim();
+        if cleaned.is_empty() {
+            return Err("empty addr() descriptor".into());
+        }
+        let entry = classify_single_target_with_bip360(cleaned, spent_before, bip360_active)?;
         return Ok(("addr".into(), entry.bip362));
     }
-    if let Some(inner) = unwrap_call(body, "tr") {
-        let has_tree = has_top_level_comma(inner);
-        let note = if has_tree {
-            "Taproot tr(...) descriptor with script tree still exposes a tweaked x-only key-path public key at rest in every derived scriptPubKey"
-        } else {
-            "Taproot tr(...) descriptor exposes a tweaked x-only secp256k1 public key at rest in every derived scriptPubKey"
-        };
-        return Ok((
-            "tr".into(),
-            Bip362Classification {
-                class: Bip362ExposureClass::ExposedAtRest,
-                spec_version: BIP362_SPEC_REF,
-                evidence: vec![note.into()],
-                action_today: "Avoid receiving new long-term funds to tr(...) if eliminating at-rest exposure today; prefer fresh wpkh/wsh until P2MR activates.",
-            },
-        ));
+    if let Some(exposed) = classify_exposed_at_rest_descriptor(body)? {
+        return Ok(exposed);
     }
-    if unwrap_call(body, "pk").is_some() {
-        return Ok((
-            "pk".into(),
-            Bip362Classification {
-                class: Bip362ExposureClass::ExposedAtRest,
-                spec_version: BIP362_SPEC_REF,
-                evidence: vec![
-                    "bare P2PK pk(...) descriptor embeds a raw secp256k1 public key directly in every derived scriptPubKey"
-                        .into(),
-                ],
-                action_today: "Sweep funds to a fresh, never-spent wpkh/wsh descriptor immediately.",
-            },
-        ));
-    }
-    if unwrap_call(body, "multi").is_some() || unwrap_call(body, "sortedmulti").is_some() {
-        let kind = if body.starts_with("sortedmulti(") {
-            "sortedmulti"
-        } else {
-            "multi"
-        };
-        return Ok((
-            kind.into(),
-            Bip362Classification {
-                class: Bip362ExposureClass::ExposedAtRest,
-                spec_version: BIP362_SPEC_REF,
-                evidence: vec![format!(
-                    "bare {kind}(...) descriptor embeds raw secp256k1 public keys directly in scriptPubKey"
-                )],
-                action_today: "Migrate bare multisig to wsh(sortedmulti(...)) to hide keys behind a 32-byte script hash at rest.",
-            },
-        ));
-    }
-    if unwrap_call(body, "combo").is_some() {
-        return Ok((
-            "combo".into(),
-            Bip362Classification {
-                class: Bip362ExposureClass::ExposedAtRest,
-                spec_version: BIP362_SPEC_REF,
-                evidence: vec![
-                    "combo(...) expands to P2PK + P2PKH + P2WPKH + P2SH-P2WPKH; fail-closed merges to EXPOSED_AT_REST due to the P2PK branch"
-                        .into(),
-                ],
-                action_today: "Replace combo(...) with an explicit wpkh(...) descriptor and audit active UTXOs via listunspent.json.",
-            },
-        ));
-    }
-
-    if let Some(kind) = detect_hash_descriptor_kind(body) {
+    if let Some(kind) = detect_and_validate_hash_descriptor(body)? {
         return Ok((
             kind,
             classify_hash_descriptor(body, spent_before, is_ranged),
@@ -503,32 +702,168 @@ fn classify_descriptor_body(
     ))
 }
 
-fn detect_hash_descriptor_kind(body: &str) -> Option<String> {
-    if unwrap_call(body, "wpkh").is_some() {
-        return Some("wpkh".into());
+fn classify_exposed_at_rest_descriptor(
+    body: &str,
+) -> Result<Option<(String, Bip362Classification)>, String> {
+    if let Some(inner) = unwrap_call(body, "tr") {
+        let args = split_top_level_args(inner);
+        let Some(internal_key) = args.first() else {
+            return Err("empty tr() descriptor".into());
+        };
+        if internal_key.is_empty() {
+            return Err("empty tr() descriptor".into());
+        }
+        validate_key_expression(internal_key, true)?;
+        let has_tree = has_top_level_comma(inner);
+        if has_tree && args.get(1).is_none_or(|tree| tree.is_empty()) {
+            return Err("empty script tree in tr(...) descriptor".into());
+        }
+        let note = if has_tree {
+            "Taproot tr(...) descriptor with script tree still exposes a tweaked x-only key-path public key at rest in every derived scriptPubKey"
+        } else {
+            "Taproot tr(...) descriptor exposes a tweaked x-only secp256k1 public key at rest in every derived scriptPubKey"
+        };
+        return Ok(Some((
+            "tr".into(),
+            Bip362Classification {
+                class: Bip362ExposureClass::ExposedAtRest,
+                spec_version: BIP362_SPEC_REF,
+                evidence: vec![note.into()],
+                action_today: "Avoid receiving new long-term funds to tr(...) if eliminating at-rest exposure today; prefer fresh wpkh/wsh until P2MR activates.",
+            },
+        )));
     }
-    if unwrap_call(body, "pkh").is_some() {
-        return Some("pkh".into());
+    if let Some(inner) = unwrap_call(body, "pk") {
+        validate_key_expression(inner, false)?;
+        return Ok(Some((
+            "pk".into(),
+            Bip362Classification {
+                class: Bip362ExposureClass::ExposedAtRest,
+                spec_version: BIP362_SPEC_REF,
+                evidence: vec![
+                    "bare P2PK pk(...) descriptor embeds a raw secp256k1 public key directly in every derived scriptPubKey"
+                        .into(),
+                ],
+                action_today: "Sweep funds to a fresh, never-spent wpkh/wsh descriptor immediately.",
+            },
+        )));
+    }
+    if let Some(inner) = unwrap_call(body, "multi") {
+        validate_multisig_args("multi", inner)?;
+        return Ok(Some((
+            "multi".into(),
+            Bip362Classification {
+                class: Bip362ExposureClass::ExposedAtRest,
+                spec_version: BIP362_SPEC_REF,
+                evidence: vec![
+                    "bare multi(...) descriptor embeds raw secp256k1 public keys directly in scriptPubKey"
+                        .into(),
+                ],
+                action_today: "Migrate bare multisig to wsh(sortedmulti(...)) to hide keys behind a 32-byte script hash at rest.",
+            },
+        )));
+    }
+    if let Some(inner) = unwrap_call(body, "sortedmulti") {
+        validate_multisig_args("sortedmulti", inner)?;
+        return Ok(Some((
+            "sortedmulti".into(),
+            Bip362Classification {
+                class: Bip362ExposureClass::ExposedAtRest,
+                spec_version: BIP362_SPEC_REF,
+                evidence: vec![
+                    "bare sortedmulti(...) descriptor embeds raw secp256k1 public keys directly in scriptPubKey"
+                        .into(),
+                ],
+                action_today: "Migrate bare multisig to wsh(sortedmulti(...)) to hide keys behind a 32-byte script hash at rest.",
+            },
+        )));
+    }
+    if let Some(inner) = unwrap_call(body, "combo") {
+        validate_key_expression(inner, false)?;
+        return Ok(Some((
+            "combo".into(),
+            Bip362Classification {
+                class: Bip362ExposureClass::ExposedAtRest,
+                spec_version: BIP362_SPEC_REF,
+                evidence: vec![
+                    "combo(...) expands to P2PK + P2PKH + P2WPKH + P2SH-P2WPKH; fail-closed merges to EXPOSED_AT_REST due to the P2PK branch"
+                        .into(),
+                ],
+                action_today: "Replace combo(...) with an explicit wpkh(...) descriptor and audit active UTXOs via listunspent.json.",
+            },
+        )));
+    }
+    Ok(None)
+}
+
+fn validate_wsh_inner(inner: &str) -> Result<String, String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Err("empty wsh() descriptor".into());
+    }
+    if unwrap_call(trimmed, "wsh").is_some()
+        || unwrap_call(trimmed, "sh").is_some()
+        || unwrap_call(trimmed, "tr").is_some()
+        || unwrap_call(trimmed, "wpkh").is_some()
+    {
+        return Err("illegal nested script wrapper inside wsh(...)".into());
+    }
+    if let Some(m) = unwrap_call(trimmed, "sortedmulti") {
+        validate_multisig_args("sortedmulti", m)?;
+        return Ok("wsh(sortedmulti)".into());
+    }
+    if let Some(m) = unwrap_call(trimmed, "multi") {
+        validate_multisig_args("multi", m)?;
+        return Ok("wsh(multi)".into());
+    }
+    if let Some(k) = unwrap_call(trimmed, "pk") {
+        validate_key_expression(k, false)?;
+    } else if let Some(k) = unwrap_call(trimmed, "pkh") {
+        validate_key_expression(k, false)?;
+    }
+    Ok("wsh".into())
+}
+
+fn detect_and_validate_hash_descriptor(body: &str) -> Result<Option<String>, String> {
+    if let Some(inner) = unwrap_call(body, "wpkh") {
+        validate_key_expression(inner, false)?;
+        return Ok(Some("wpkh".into()));
+    }
+    if let Some(inner) = unwrap_call(body, "pkh") {
+        validate_key_expression(inner, false)?;
+        return Ok(Some("pkh".into()));
     }
     if let Some(inner) = unwrap_call(body, "wsh") {
-        if unwrap_call(inner, "sortedmulti").is_some() {
-            return Some("wsh(sortedmulti)".into());
-        }
-        if unwrap_call(inner, "multi").is_some() {
-            return Some("wsh(multi)".into());
-        }
-        return Some("wsh".into());
+        return Ok(Some(validate_wsh_inner(inner)?));
     }
     if let Some(inner) = unwrap_call(body, "sh") {
-        if unwrap_call(inner, "wpkh").is_some() {
-            return Some("sh(wpkh)".into());
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            return Err("empty sh() descriptor".into());
         }
-        if unwrap_call(inner, "wsh").is_some() {
-            return Some("sh(wsh)".into());
+        if unwrap_call(trimmed, "sh").is_some() || unwrap_call(trimmed, "tr").is_some() {
+            return Err("illegal nested script wrapper inside sh(...)".into());
         }
-        return Some("sh".into());
+        if let Some(k) = unwrap_call(trimmed, "wpkh") {
+            validate_key_expression(k, false)?;
+            return Ok(Some("sh(wpkh)".into()));
+        }
+        if let Some(w) = unwrap_call(trimmed, "wsh") {
+            let _ = validate_wsh_inner(w)?;
+            return Ok(Some("sh(wsh)".into()));
+        }
+        if let Some(m) = unwrap_call(trimmed, "sortedmulti") {
+            validate_multisig_args("sortedmulti", m)?;
+        } else if let Some(m) = unwrap_call(trimmed, "multi") {
+            validate_multisig_args("multi", m)?;
+        } else if let Some(k) = unwrap_call(trimmed, "pk") {
+            validate_key_expression(k, false)?;
+        } else if let Some(k) = unwrap_call(trimmed, "pkh") {
+            validate_key_expression(k, false)?;
+        }
+        return Ok(Some("sh".into()));
     }
-    None
+    Ok(None)
 }
 
 fn classify_hash_descriptor(
@@ -664,5 +999,137 @@ mod tests {
         assert!(!res.descriptor_redacted.contains("xprv"));
         assert!(res.descriptor_redacted.contains("<REDACTED_EXT_PRIVKEY>"));
         assert_eq!(res.bip362.class, Bip362ExposureClass::Undetermined);
+    }
+
+    #[test]
+    fn wif_private_key_in_descriptor_is_detected_and_redacted() {
+        // Public BIP-380 WIF test vector
+        let wif = "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1";
+        let row = DescriptorInputRow {
+            descriptor: format!("pkh({wif})"),
+            active: None,
+            internal: None,
+            spent_before: None,
+        };
+        let res = audit_single_descriptor(&row).unwrap();
+        assert!(res.contains_private_key_warning);
+        assert!(!res.descriptor_redacted.contains(wif));
+        assert_eq!(res.descriptor_redacted, "pkh(<REDACTED_WIF_PRIVKEY>)");
+    }
+
+    #[test]
+    fn empty_tr_and_invalid_pk_descriptors_are_rejected() {
+        for bad in [
+            "tr()",
+            "pk()",
+            "pk(not-a-valid-key)",
+            "multi(3,0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)",
+        ] {
+            let row = DescriptorInputRow {
+                descriptor: bad.into(),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_err(),
+                "expected error for malformed descriptor: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_p2mr_descriptor_respects_bip360_active_flag() {
+        let row = DescriptorInputRow {
+            descriptor: format!("raw(5220{})", "11".repeat(32)),
+            active: None,
+            internal: None,
+            spent_before: Some(false),
+        };
+        let pre = audit_single_descriptor_with_bip360(&row, false).unwrap();
+        assert_eq!(pre.bip362.class, Bip362ExposureClass::Undetermined);
+
+        let active = audit_single_descriptor_with_bip360(&row, true).unwrap();
+        assert_eq!(active.bip362.class, Bip362ExposureClass::ExposedOnSpend);
+    }
+
+    #[test]
+    fn bip380_invalid_key_expressions_and_nested_errors_are_rejected() {
+        let valid_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let valid_xpub = "xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ";
+        let invalid_cases = [
+            // Origin fingerprint too short / too long / non-hex
+            format!("pk([deadbee]{valid_pk})"),
+            format!("pk([deadbeef0]{valid_pk})"),
+            format!("pk([deadbeeg]{valid_pk})"),
+            // Hardened derivation on xpub
+            format!("pk({valid_xpub}/0')"),
+            format!("pk({valid_xpub}/*h)"),
+            // Out-of-range child index (>= 2^31)
+            format!("pk([deadbeef/2147483648]{valid_pk})"),
+            format!("pk({valid_xpub}/2147483648)"),
+            // Wildcard in non-final position or in origin
+            format!("pk({valid_xpub}/*/0)"),
+            format!("pk([deadbeef/*]{valid_xpub})"),
+            // Trailing slash / empty step
+            format!("pk({valid_xpub}/0/)"),
+            format!("pk({valid_xpub}//0)"),
+            // Derivation path on raw hex pubkey
+            format!("pk({valid_pk}/0)"),
+            // Corrupted xpub checksum
+            "pk(xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsR)".to_string(),
+            // Nested sh(wsh(multi(...))) with threshold > key count
+            format!("sh(wsh(multi(2,{valid_pk})))"),
+        ];
+        for bad in &invalid_cases {
+            let row = DescriptorInputRow {
+                descriptor: bad.clone(),
+                active: None,
+                internal: None,
+                spent_before: None,
+            };
+            assert!(
+                audit_single_descriptor(&row).is_err(),
+                "expected BIP-380 validation failure for: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_paths_and_wallet_name_redact_private_key_material() {
+        let wif = "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1";
+        let pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+        // Missing threshold in multi(...) where WIF lands in threshold slot must redact error
+        let row = DescriptorInputRow {
+            descriptor: format!("multi({wif},{pk})"),
+            active: None,
+            internal: None,
+            spent_before: None,
+        };
+        let err = audit_single_descriptor(&row).unwrap_err();
+        assert!(!err.contains(wif), "error leaked WIF: {err}");
+        assert!(err.contains("<REDACTED_WIF_PRIVKEY>"), "{err}");
+
+        // wallet_name containing xprv must be redacted in parsed & audited reports
+        let json = format!(
+            r#"{{"wallet_name":"backup-xprvDummyWalletSecret","descriptors":[{{"desc":"pk({pk})"}}]}}"#
+        );
+        let (wallet, rows) = parse_listdescriptors_json(&json).unwrap();
+        assert!(!wallet.as_deref().unwrap().contains("xprvDummyWalletSecret"));
+        let report = audit_descriptors(
+            Some("backup-xprvDummyWalletSecret".into()),
+            "bitcoin-core-listdescriptors-json",
+            &rows,
+        )
+        .unwrap();
+        assert!(report.private_key_warnings >= 1);
+        assert!(
+            !report
+                .wallet_name
+                .as_deref()
+                .unwrap()
+                .contains("xprvDummyWalletSecret")
+        );
     }
 }

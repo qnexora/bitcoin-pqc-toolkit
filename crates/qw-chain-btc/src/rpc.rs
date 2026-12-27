@@ -1,13 +1,184 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use qw_common::error::ChainError;
 
 use crate::transaction::Utxo;
 
+const MAX_BTC_SUPPLY_SATS: u64 = 2_100_000_000_000_000;
+
+/// Parse a raw JSON token (from `serde_json::value::RawValue`) into exact
+/// satoshis without intermediate `f64` rounding.
+///
+/// Accepts JSON numbers (preserving exact decimal/scientific text such as
+/// `1.00000000000000001` or `1e-400` so sub-satoshi values are rejected
+/// instead of silently rounded) and JSON strings.
+///
+/// # Errors
+/// Returns an error message describing the invalid amount without echoing
+/// non-numeric secret-like payloads.
+pub fn parse_raw_json_btc_to_sats(raw_json: &str, context: &str) -> Result<u64, String> {
+    let trimmed = raw_json.trim();
+    if trimmed.starts_with('"') {
+        let s: String = serde_json::from_str(trimmed)
+            .map_err(|_| format!("invalid BTC amount string for {context}"))?;
+        return parse_btc_decimal_to_sats(&s, context);
+    }
+    if trimmed.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        return parse_btc_decimal_to_sats(trimmed, context);
+    }
+    Err(format!(
+        "invalid BTC amount type for {context}: expected decimal number or string"
+    ))
+}
+
+/// Parse a JSON BTC amount (number or string) into exact satoshis using pure
+/// base-10 integer arithmetic (zero floating-point rounding).
+///
+/// Accepts both fixed-point decimals (`"0.29000000"`, `0.29`) and positive
+/// scientific notation emitted by `serde_json::Number` for small amounts
+/// (`1e-8`, `3.3e-6`, `5.46e-6`). Rejects negative values, sub-satoshi
+/// precision, malformed strings, and amounts exceeding 21M BTC.
+///
+/// # Errors
+/// Returns an error message describing the invalid amount.
+pub fn parse_btc_value_to_sats(val: &serde_json::Value, context: &str) -> Result<u64, String> {
+    let raw = match val {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        _ => {
+            return Err(format!(
+                "invalid BTC amount type for {context}: expected decimal number or string"
+            ));
+        }
+    };
+    parse_btc_decimal_to_sats(&raw, context)
+}
+
+fn format_safe_amount_for_err(raw: &str) -> String {
+    let is_numeric_like = raw.len() <= 32
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'));
+    if is_numeric_like {
+        format!("'{raw}'")
+    } else {
+        "<redacted-invalid-amount>".to_string()
+    }
+}
+
+/// Parse a non-negative base-10 BTC decimal string (including scientific
+/// notation such as `1e-8` or `5.46e-6`) into exact satoshis.
+///
+/// # Errors
+/// Returns an error message if the input is negative, malformed, has
+/// non-zero sub-satoshi digits, or exceeds the 21M BTC supply cap.
+pub fn parse_btc_decimal_to_sats(raw: &str, context: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let safe_raw = format_safe_amount_for_err(s);
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return Err(format!(
+            "invalid BTC amount {safe_raw} for {context}: expected non-negative decimal"
+        ));
+    }
+
+    let (mantissa, exp) = if let Some(pos) = s.find(['e', 'E']) {
+        let m = &s[..pos];
+        let e_str = &s[pos + 1..];
+        let e = e_str
+            .parse::<i32>()
+            .map_err(|_| format!("malformed exponent in BTC amount {safe_raw} for {context}"))?;
+        (m, e)
+    } else {
+        (s, 0i32)
+    };
+
+    let (whole_str, frac_str) = match mantissa.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                return Err(format!("malformed BTC amount {safe_raw} for {context}"));
+            }
+            (w, f)
+        }
+        None => (mantissa, ""),
+    };
+
+    if (whole_str.is_empty() && frac_str.is_empty())
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("malformed BTC amount {safe_raw} for {context}"));
+    }
+
+    let mut digits = String::with_capacity(whole_str.len() + frac_str.len());
+    digits.push_str(whole_str);
+    digits.push_str(frac_str);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+
+    if exp < -30 {
+        return Err(format!(
+            "sub-satoshi precision in BTC amount {safe_raw} for {context}: at most 8 decimal places allowed"
+        ));
+    }
+    if exp > 30 {
+        return Err(format!(
+            "amount {safe_raw} BTC exceeds maximum Bitcoin supply for {context}"
+        ));
+    }
+
+    let frac_len = i32::try_from(frac_str.len())
+        .map_err(|_| format!("malformed BTC amount {safe_raw} for {context}"))?;
+    let shift = 8i32 + exp - frac_len;
+
+    let sats_str = if shift >= 0 {
+        let zeros = usize::try_from(shift).unwrap_or(0);
+        if trimmed.len().saturating_add(zeros) > 16 {
+            return Err(format!(
+                "amount {safe_raw} BTC exceeds maximum Bitcoin supply for {context}"
+            ));
+        }
+        let mut out = String::with_capacity(trimmed.len() + zeros);
+        out.push_str(trimmed);
+        for _ in 0..zeros {
+            out.push('0');
+        }
+        out
+    } else {
+        let drop_digits = usize::try_from(-shift).unwrap_or(usize::MAX);
+        if drop_digits >= trimmed.len() {
+            return Err(format!(
+                "sub-satoshi precision in BTC amount {safe_raw} for {context}: at most 8 decimal places allowed"
+            ));
+        }
+        let split = trimmed.len() - drop_digits;
+        if !trimmed[split..].bytes().all(|b| b == b'0') {
+            return Err(format!(
+                "sub-satoshi precision in BTC amount {safe_raw} for {context}: at most 8 decimal places allowed"
+            ));
+        }
+        trimmed[..split].to_string()
+    };
+
+    let sats: u64 = sats_str
+        .parse()
+        .map_err(|_| format!("satoshi overflow for BTC amount {safe_raw} ({context})"))?;
+
+    if sats > MAX_BTC_SUPPLY_SATS {
+        return Err(format!(
+            "amount {safe_raw} BTC exceeds maximum Bitcoin supply for {context}"
+        ));
+    }
+    Ok(sats)
+}
+
 // ── BTQ testnet RPC client ──────────────────────────────────────────
 
 /// Configuration for connecting to a BTQ testnet node.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BtcRpcConfig {
     /// RPC endpoint URL (e.g., `http://localhost:18332`).
     pub url: String,
@@ -19,6 +190,18 @@ pub struct BtcRpcConfig {
     pub timeout_secs: u64,
     /// Maximum number of retry attempts.
     pub max_retries: u32,
+}
+
+impl fmt::Debug for BtcRpcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BtcRpcConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<REDACTED>"))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl BtcRpcConfig {
@@ -156,7 +339,7 @@ impl BtcRpcClient {
         struct RpcUtxo {
             txid: String,
             vout: u32,
-            amount: f64,
+            amount: Box<serde_json::value::RawValue>,
             #[serde(rename = "scriptPubKey")]
             script_pubkey: String,
         }
@@ -170,8 +353,9 @@ impl BtcRpcClient {
             .map(|u| {
                 let script_bytes = hex::decode(&u.script_pubkey)
                     .map_err(|e| ChainError::Rpc(format!("invalid script hex: {e}")))?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let sats = (u.amount * 100_000_000.0) as u64;
+                let outpoint = format!("{}:{}", u.txid, u.vout);
+                let sats = parse_raw_json_btc_to_sats(u.amount.get(), &outpoint)
+                    .map_err(ChainError::Rpc)?;
                 Ok(Utxo {
                     txid: u.txid,
                     vout: u.vout,
@@ -185,10 +369,13 @@ impl BtcRpcClient {
     /// Get the balance for an address in satoshis.
     ///
     /// # Errors
-    /// Returns `ChainError::Rpc` on RPC failure.
+    /// Returns `ChainError::Rpc` on RPC failure or satoshi sum overflow.
     pub async fn get_balance(&self, address: &str) -> Result<u64, ChainError> {
         let utxos = self.list_unspent(address).await?;
-        Ok(utxos.iter().map(|u| u.value).sum())
+        utxos.iter().try_fold(0u64, |acc, u| {
+            acc.checked_add(u.value)
+                .ok_or_else(|| ChainError::Rpc("address balance overflow".into()))
+        })
     }
 
     /// Broadcast a raw transaction hex.
@@ -240,6 +427,65 @@ mod tests {
         assert_eq!(config.max_retries, 3);
         assert!(config.username.is_none());
         assert!(config.password.is_none());
+    }
+
+    #[test]
+    fn rpc_config_debug_redacts_password() {
+        let config = BtcRpcConfig {
+            url: "http://localhost:18332".to_string(),
+            username: Some("rpcuser".to_string()),
+            password: Some("super-secret-rpc-pass".to_string()),
+            timeout_secs: 30,
+            max_retries: 3,
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret-rpc-pass"));
+        assert!(rendered.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn exact_btc_decimal_parser_handles_float_pitfalls_and_small_utxos() {
+        // 0.29 * 1e8 in IEEE-754 f64 is 28_999_999.999999996 (truncates to 28_999_999!).
+        assert_eq!(
+            parse_btc_value_to_sats(&serde_json::json!(0.2900_0000), "tx:0").unwrap(),
+            29_000_000
+        );
+        assert_eq!(
+            parse_btc_decimal_to_sats("0.29000000", "tx:0").unwrap(),
+            29_000_000
+        );
+        // Small JSON floats serialized by serde_json in scientific notation.
+        assert_eq!(
+            parse_btc_value_to_sats(&serde_json::json!(0.0000_0001), "tx:1").unwrap(),
+            1
+        );
+        assert_eq!(
+            parse_btc_value_to_sats(&serde_json::json!(0.0000_0330), "tx:2").unwrap(),
+            330
+        );
+        assert_eq!(
+            parse_btc_value_to_sats(&serde_json::json!(0.0000_0546), "tx:3").unwrap(),
+            546
+        );
+        assert_eq!(
+            parse_btc_value_to_sats(&serde_json::json!(0), "tx:4").unwrap(),
+            0
+        );
+        // Reject negative, sub-satoshi, and > 21M BTC, including extreme JSON raw precision.
+        assert!(parse_btc_value_to_sats(&serde_json::json!(-0.0000_0001), "tx:5").is_err());
+        assert!(parse_btc_decimal_to_sats("0.000000001", "tx:6").is_err());
+        assert!(parse_btc_decimal_to_sats("1e-9", "tx:7").is_err());
+        assert!(parse_btc_value_to_sats(&serde_json::json!(21_000_001), "tx:8").is_err());
+        assert!(parse_raw_json_btc_to_sats("1.00000000000000001", "tx:9").is_err());
+        assert!(parse_raw_json_btc_to_sats("21000000.000000001", "tx:10").is_err());
+        assert!(parse_raw_json_btc_to_sats("1e-400", "tx:11").is_err());
+        // Non-numeric secret passed into amount must not be echoed in errors.
+        let secret_err = parse_btc_decimal_to_sats(
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1",
+            "tx:12",
+        )
+        .unwrap_err();
+        assert!(!secret_err.contains("L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"));
     }
 
     #[test]

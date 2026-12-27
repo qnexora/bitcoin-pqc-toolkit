@@ -1,5 +1,7 @@
 use k256::PublicKey as Secp256k1PublicKey;
+use k256::SecretKey as Secp256k1SecretKey;
 use k256::schnorr::VerifyingKey as SchnorrVerifyingKey;
+use ripemd::Ripemd160;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -57,6 +59,12 @@ impl AddressAnalyzer {
     /// # Errors
     /// Returns `RiskEngineError::DataSource` if the HTTP client cannot be initialized.
     pub fn new(config: BlockstreamConfig) -> Result<Self, RiskEngineError> {
+        if config.max_requests_per_sec == 0 {
+            return Err(RiskEngineError::DataSource(
+                "max_requests_per_sec must be at least 1".into(),
+            ));
+        }
+
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs))
             .build()
@@ -120,38 +128,7 @@ impl AddressAnalyzer {
 
     async fn fetch_and_analyze(&self, address: &str) -> Result<AddressAnalysis, RiskEngineError> {
         let addr_info = self.fetch_address_info(address).await?;
-        let address_type = detect_address_type(address);
-        let public_key_exposed =
-            address_type.exposes_pubkey_at_creation() || addr_info.chain_stats.spent_txo_count > 0;
-        let reuse_count = addr_info.chain_stats.tx_count.saturating_sub(1);
-        let balance_sats = addr_info
-            .chain_stats
-            .funded_txo_sum
-            .saturating_sub(addr_info.chain_stats.spent_txo_sum);
-
-        // Estimate dormancy from mempool stats (simplified)
-        // In production, we'd fetch the latest transaction timestamp
-        let dormancy_days = if addr_info.chain_stats.tx_count == 0 {
-            0
-        } else {
-            // Placeholder: would need actual tx timestamp from API
-            0
-        };
-
-        Ok(AddressAnalysis {
-            address: address.to_string(),
-            address_type,
-            public_key_exposed,
-            reuse_count,
-            balance_sats,
-            dormancy_days,
-            tx_count: addr_info.chain_stats.tx_count,
-            // DeFi interaction data would come from on-chain contract analysis.
-            // For now, defaults to 0 — will be populated when DeFi indexer is integrated.
-            defi_interaction_count: 0,
-            has_locked_defi_funds: false,
-            data_complete: true,
-        })
+        Ok(analyze_chain_stats(address, &addr_info.chain_stats))
     }
 
     async fn fetch_address_info(
@@ -202,28 +179,25 @@ impl AddressAnalyzer {
     }
 
     async fn rate_limit(&self) {
-        let min_interval =
-            Duration::from_millis(1000 / u64::from(self.config.max_requests_per_sec));
-        let should_wait = {
-            let last = self.last_request.lock().ok();
-            last.and_then(|l| *l).map(|t| {
-                let elapsed = t.elapsed();
-                if elapsed < min_interval {
-                    min_interval.saturating_sub(elapsed)
-                } else {
-                    Duration::ZERO
+        let rps = self.config.max_requests_per_sec.max(1);
+        let min_interval = Duration::from_millis(1000 / u64::from(rps));
+        let wait = if let Ok(mut last) = self.last_request.lock() {
+            let now = Instant::now();
+            let scheduled = match *last {
+                Some(prev) => {
+                    let next_slot = prev + min_interval;
+                    if next_slot > now { next_slot } else { now }
                 }
-            })
+                None => now,
+            };
+            *last = Some(scheduled);
+            scheduled.saturating_duration_since(now)
+        } else {
+            Duration::ZERO
         };
 
-        if let Some(wait) = should_wait {
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-        }
-
-        if let Ok(mut last) = self.last_request.lock() {
-            *last = Some(Instant::now());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
     }
 }
@@ -243,7 +217,206 @@ struct ChainStats {
     spent_txo_count: u32,
 }
 
+/// Convert single-address Esplora `/address/{addr}` chain statistics into a
+/// fail-closed [`AddressAnalysis`].
+///
+/// Per BIP-362 (ref `v0.9.0`):
+/// - Multiple receives with zero spends (`spent_txo_count == 0`) do NOT expose
+///   a hash-committed public key (`reuse_count` tracks spend count, not
+///   `tx_count - 1`).
+/// - A positive `spent_txo_count` alone proves key exposure for P2PKH/P2WPKH,
+///   but NOT for opaque P2SH/P2WSH/P2MR scripts whose revealed script has not
+///   been inspected.
+/// - A single-address Esplora summary cannot inspect inner scripts, prove the
+///   absence of cross-script key publication, or compute true dormancy
+///   timestamps, so `data_complete` is always `false` (fail-closed).
+fn analyze_chain_stats(address: &str, stats: &ChainStats) -> AddressAnalysis {
+    let address_type = detect_address_type(address);
+    let public_key_exposed = address_type.exposes_pubkey_at_creation()
+        || (address_type == AddressType::P2pkh && stats.spent_txo_count > 0);
+    let reuse_count = stats.spent_txo_count;
+    let balance_sats = stats.funded_txo_sum.saturating_sub(stats.spent_txo_sum);
+
+    AddressAnalysis {
+        address: address.to_string(),
+        address_type,
+        public_key_exposed,
+        reuse_count,
+        balance_sats,
+        // Esplora `/address/{addr}` summary does not include tx timestamps;
+        // `data_complete = false` signals that full history/dormancy is unavailable.
+        dormancy_days: 0,
+        tx_count: stats.tx_count,
+        defi_interaction_count: 0,
+        has_locked_defi_funds: false,
+        data_complete: false,
+    }
+}
+
+/// Returns `true` if `token` is a valid `Base58Check`-encoded Bitcoin WIF private
+/// key (mainnet `0x80` or testnet/regtest `0xEF`, uncompressed 32-byte or
+/// compressed 33-byte `0x01`-suffixed payload with a valid double-SHA256 checksum).
+#[must_use]
+pub fn is_valid_bitcoin_wif(token: &str) -> bool {
+    if token.len() < 50 || token.len() > 53 {
+        return false;
+    }
+    let Some(raw) = decode_base58(token) else {
+        return false;
+    };
+    let payload_len = match raw.len() {
+        37 => 33, // [version(1) | privkey(32)] + checksum(4)
+        38 => {
+            if raw[33] != 0x01 {
+                return false;
+            }
+            34 // [version(1) | privkey(32) | compressed(0x01)] + checksum(4)
+        }
+        _ => return false,
+    };
+    if !matches!(raw[0], 0x80 | 0xEF) {
+        return false;
+    }
+    let payload = &raw[..payload_len];
+    let checksum = &raw[payload_len..];
+    let hash1 = Sha256::digest(payload);
+    let hash2 = Sha256::digest(hash1);
+    &hash2[..4] == checksum
+}
+
+/// Compute Bitcoin `HASH160(data) = RIPEMD160(SHA256(data))`.
+#[must_use]
+pub fn hash160(data: &[u8]) -> [u8; 20] {
+    let sha = Sha256::digest(data);
+    Ripemd160::digest(sha).into()
+}
+
+/// Returns `true` if `token` is a cryptographically valid `Base58Check`-encoded
+/// BIP-32 extended public or private key (82 bytes = 78-byte payload + 4-byte
+/// double-SHA256 checksum, valid version prefix, and valid secp256k1 key material).
+///
+/// Returns `Some(true)` for a valid extended private key, `Some(false)` for a
+/// valid extended public key, or `None` if invalid.
+#[must_use]
+pub fn validate_bip32_extended_key(token: &str) -> Option<bool> {
+    if token.len() < 100 || token.len() > 120 {
+        return None;
+    }
+    let raw = decode_base58(token)?;
+    if raw.len() != 82 {
+        return None;
+    }
+    let payload = &raw[..78];
+    let checksum = &raw[78..82];
+    let hash1 = Sha256::digest(payload);
+    let hash2 = Sha256::digest(hash1);
+    if &hash2[..4] != checksum {
+        return None;
+    }
+    let version = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let is_private = match version {
+        // Mainnet xprv/yprv/zprv/Yprv/Zprv & testnet tprv/uprv/vprv
+        0x0488_ADE4 | 0x049D_7878 | 0x04B2_430C | 0x0295_B005 | 0x02AA_7A99 | 0x0435_8394
+        | 0x044A_4E28 | 0x045F_18BC => true,
+        // Mainnet xpub/ypub/zpub/Ypub/Zpub & testnet tpub/upub/vpub
+        0x0488_B21E | 0x049D_7CB2 | 0x04B2_4746 | 0x0295_B43F | 0x02AA_7ED3 | 0x0435_87CF
+        | 0x044A_5262 | 0x045F_1CF6 => false,
+        _ => return None,
+    };
+
+    // BIP-32 depth 0 requires zero parent fingerprint and zero child number.
+    if payload[4] == 0 && (payload[5..9] != [0; 4] || payload[9..13] != [0; 4]) {
+        return None;
+    }
+
+    if is_private {
+        if payload[45] != 0x00 || Secp256k1SecretKey::from_slice(&payload[46..78]).is_err() {
+            return None;
+        }
+    } else if !is_valid_sec1_pubkey(&payload[45..78]) {
+        return None;
+    }
+
+    Some(is_private)
+}
+
+/// Returns `true` if `bytes` is a valid SEC1 secp256k1 public key
+/// (33-byte compressed, 65-byte uncompressed, or 65-byte hybrid) or a valid
+/// 32-byte BIP-340 x-only public key when `allow_xonly` is `true`.
+#[must_use]
+pub fn is_valid_secp256k1_pubkey_bytes(bytes: &[u8], allow_xonly: bool) -> bool {
+    if allow_xonly && bytes.len() == 32 {
+        return SchnorrVerifyingKey::from_bytes(bytes).is_ok();
+    }
+    is_valid_sec1_pubkey(bytes)
+}
+
 // ── Address type detection ──────────────────────────────────────────
+
+/// Decode a valid Bitcoin address (`Bech32`/`Bech32m` `SegWit` v0..v16 or
+/// `Base58Check` P2PKH/P2SH) into its canonical `scriptPubKey` bytes.
+///
+/// Returns `None` if the address is malformed, has an invalid checksum, or
+/// uses an unsupported HRP/version/length.
+#[must_use]
+pub fn address_to_script_pubkey(address: &str) -> Option<Vec<u8>> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok((hrp, version, program)) = bech32::segwit::decode(trimmed) {
+        let hrp_lower = hrp.as_str().to_ascii_lowercase();
+        if !matches!(hrp_lower.as_str(), "bc" | "tb" | "bcrt") {
+            return None;
+        }
+        let ver = version.to_u8();
+        if ver > 16 || program.len() < 2 || program.len() > 40 {
+            return None;
+        }
+        if ver == 0 && program.len() != 20 && program.len() != 32 {
+            return None;
+        }
+        let op_ver = if ver == 0 { 0x00 } else { 0x50 + ver };
+        #[allow(clippy::cast_possible_truncation)]
+        let prog_len = program.len() as u8;
+        let mut spk = Vec::with_capacity(2 + program.len());
+        spk.push(op_ver);
+        spk.push(prog_len);
+        spk.extend_from_slice(&program);
+        return Some(spk);
+    }
+
+    let raw = decode_base58(trimmed)?;
+    if raw.len() != 25 {
+        return None;
+    }
+    let payload = &raw[..21];
+    let checksum = &raw[21..25];
+    let hash1 = Sha256::digest(payload);
+    let hash2 = Sha256::digest(hash1);
+    if &hash2[..4] != checksum {
+        return None;
+    }
+    let hash160 = &payload[1..21];
+    match payload[0] {
+        0x00 | 0x6F => {
+            let mut spk = Vec::with_capacity(25);
+            spk.extend_from_slice(&[0x76, 0xA9, 0x14]);
+            spk.extend_from_slice(hash160);
+            spk.extend_from_slice(&[0x88, 0xAC]);
+            Some(spk)
+        }
+        0x05 | 0xC4 => {
+            let mut spk = Vec::with_capacity(23);
+            spk.extend_from_slice(&[0xA9, 0x14]);
+            spk.extend_from_slice(hash160);
+            spk.push(0x87);
+            Some(spk)
+        }
+        _ => None,
+    }
+}
 
 /// Detect and strictly validate a Bitcoin address (or raw SEC1 public key hex).
 ///
@@ -526,6 +699,80 @@ mod tests {
     fn analyzer_creation() {
         let analyzer = AddressAnalyzer::new(BlockstreamConfig::default());
         assert!(analyzer.is_ok());
+    }
+
+    #[test]
+    fn analyzer_rejects_zero_rate_limit() {
+        let config = BlockstreamConfig {
+            max_requests_per_sec: 0,
+            ..BlockstreamConfig::default()
+        };
+        assert!(AddressAnalyzer::new(config).is_err());
+    }
+
+    #[test]
+    fn analyze_chain_stats_multiple_receives_zero_spends_not_exposed() {
+        let stats = ChainStats {
+            tx_count: 2,
+            funded_txo_sum: 200_000,
+            spent_txo_sum: 0,
+            spent_txo_count: 0,
+        };
+        let analysis = analyze_chain_stats("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", &stats);
+        assert_eq!(analysis.address_type, AddressType::P2pkh);
+        assert!(!analysis.public_key_exposed);
+        assert_eq!(analysis.reuse_count, 0);
+        assert_eq!(analysis.balance_sats, 200_000);
+        assert!(!analysis.data_complete);
+    }
+
+    #[test]
+    fn analyze_chain_stats_spent_p2sh_remains_unproven_fail_closed() {
+        let stats = ChainStats {
+            tx_count: 2,
+            funded_txo_sum: 100_000,
+            spent_txo_sum: 50_000,
+            spent_txo_count: 1,
+        };
+        let analysis = analyze_chain_stats("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", &stats);
+        assert_eq!(analysis.address_type, AddressType::P2sh);
+        assert!(!analysis.public_key_exposed);
+        assert_eq!(analysis.reuse_count, 1);
+        assert!(!analysis.data_complete);
+    }
+
+    #[test]
+    fn analyze_chain_stats_spent_p2pkh_is_exposed() {
+        let stats = ChainStats {
+            tx_count: 2,
+            funded_txo_sum: 100_000,
+            spent_txo_sum: 50_000,
+            spent_txo_count: 1,
+        };
+        let analysis = analyze_chain_stats("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", &stats);
+        assert!(analysis.public_key_exposed);
+        assert_eq!(analysis.reuse_count, 1);
+        assert!(!analysis.data_complete);
+    }
+
+    #[test]
+    fn wif_detection_recognizes_bip380_public_test_vectors_and_rejects_addresses() {
+        // Official public BIP-380 WIF test vectors (not real keys)
+        assert!(is_valid_bitcoin_wif(
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"
+        ));
+        assert!(is_valid_bitcoin_wif(
+            "5KYZdUEo39z3FPrtuX2QbbwGnNP5zTd7yyr2SC1j299sBCnWjss"
+        ));
+        // Corrupted checksum must fail
+        assert!(!is_valid_bitcoin_wif(
+            "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY2"
+        ));
+        // Standard addresses must never be misclassified as WIF
+        assert!(!is_valid_bitcoin_wif("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"));
+        assert!(!is_valid_bitcoin_wif(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        ));
     }
 
     // ── API failure handling ────────────────────────────────────────
