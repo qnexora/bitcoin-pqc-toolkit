@@ -1,12 +1,14 @@
 use qw_chain_btc::address::{
     Bip360Version, LEAF_VERSION, MAX_MERKLE_TREE_DEPTH, MerkleProof, build_checksig_leaf_script,
     build_p2mr_script_pubkey, build_p2mr_witness, decode_p2mr_address, default_p2mr_tree,
-    generate_p2mr_address, p2mr_xonly_key, tapbranch_hash, tapleaf_hash, verify_merkle_proof,
-    verify_p2mr_control_block, verify_p2mr_control_block_for_version,
+    generate_p2mr_address, generate_p2mr_address_from_merkle_root, p2mr_xonly_key, tapbranch_hash,
+    tapleaf_hash, verify_merkle_proof, verify_p2mr_control_block,
+    verify_p2mr_control_block_for_version,
 };
 use qw_common::algorithm::Algorithm;
 use qw_common::types::PublicKey;
 use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Debug, Deserialize)]
 struct Bip360VectorFile {
@@ -249,4 +251,248 @@ fn bip360_v013_supports_depth0_and_exact_depth128_boundary() {
         )
         .is_ok()
     );
+}
+
+// ── Official bitcoin/bips p2mr_construction.json conformance suite ──
+
+#[derive(Debug, Deserialize)]
+struct OfficialConstructionFile {
+    version: u32,
+    test_vectors: Vec<OfficialConstructionVector>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OfficialConstructionVector {
+    id: String,
+    given: OfficialGiven,
+    #[serde(default)]
+    intermediary: OfficialIntermediary,
+    expected: OfficialExpected,
+}
+
+#[derive(Debug, Deserialize)]
+struct OfficialGiven {
+    #[serde(rename = "internalPubkey")]
+    internal_pubkey: Option<String>,
+    #[serde(rename = "scriptTree")]
+    script_tree: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OfficialIntermediary {
+    #[serde(rename = "leafHashes")]
+    leaf_hashes: Option<Vec<String>>,
+    #[serde(rename = "merkleRoot")]
+    merkle_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OfficialExpected {
+    #[serde(rename = "scriptPubKey")]
+    script_pubkey: Option<String>,
+    #[serde(rename = "bip350Address")]
+    bip350_address: Option<String>,
+    #[serde(rename = "scriptPathControlBlocks")]
+    script_path_control_blocks: Option<Vec<String>>,
+    error: Option<String>,
+}
+
+struct OfficialLeafInfo {
+    leaf_version: u8,
+    script: Vec<u8>,
+    leaf_hash: [u8; 32],
+}
+
+fn eval_official_tree(node: &Value, leaves: &mut Vec<OfficialLeafInfo>) -> [u8; 32] {
+    if let Some(arr) = node.as_array() {
+        assert_eq!(arr.len(), 2, "P2MR branch node must have 2 children");
+        let left = eval_official_tree(&arr[0], leaves);
+        let right = eval_official_tree(&arr[1], leaves);
+        tapbranch_hash(&left, &right)
+    } else if let Some(obj) = node.as_object() {
+        let script_hex = obj
+            .get("script")
+            .and_then(Value::as_str)
+            .expect("leaf missing script");
+        let leaf_version_u64 = obj
+            .get("leafVersion")
+            .and_then(Value::as_u64)
+            .expect("leaf missing leafVersion");
+        let leaf_version = u8::try_from(leaf_version_u64).expect("leafVersion fits u8");
+        let script = hex::decode(script_hex).expect("valid script hex");
+        let leaf_hash = tapleaf_hash(leaf_version & 0xFE, &script);
+        leaves.push(OfficialLeafInfo {
+            leaf_version,
+            script,
+            leaf_hash,
+        });
+        leaf_hash
+    } else {
+        panic!("unexpected scriptTree node: {node:?}");
+    }
+}
+
+fn decode_32(hex_str: &str) -> [u8; 32] {
+    hex::decode(hex_str)
+        .expect("valid hex")
+        .try_into()
+        .expect("32-byte hash")
+}
+
+fn verify_official_control_blocks(
+    vector_id: &str,
+    leaves: &[OfficialLeafInfo],
+    control_blocks: &[String],
+    merkle_root: [u8; 32],
+) {
+    assert_eq!(
+        leaves.len(),
+        control_blocks.len(),
+        "control block count mismatch in {vector_id}"
+    );
+
+    for (idx, (leaf, cb_hex)) in leaves.iter().zip(control_blocks).enumerate() {
+        let cb = hex::decode(cb_hex).expect("valid control block hex");
+        assert_eq!(
+            cb[0],
+            (leaf.leaf_version & 0xFE) | 0x01,
+            "control byte mismatch in {vector_id} leaf {idx}"
+        );
+
+        verify_p2mr_control_block_for_version(
+            &cb,
+            &leaf.script,
+            &merkle_root,
+            Bip360Version::DraftV0_13_0,
+        )
+        .unwrap_or_else(|e| panic!("v0.13.0 verification failed for {vector_id} leaf {idx}: {e}"));
+
+        let v12_res = verify_p2mr_control_block(&cb, &leaf.script, &merkle_root);
+        if cb.len() == 1 {
+            assert!(
+                v12_res.is_err(),
+                "v0.12.1 must reject depth-0 control block in {vector_id}"
+            );
+        } else {
+            v12_res.unwrap_or_else(|e| {
+                panic!("v0.12.1 verification failed for {vector_id} leaf {idx}: {e}")
+            });
+        }
+
+        let mut wrong_root = merkle_root;
+        wrong_root[0] ^= 0x01;
+        assert!(
+            verify_p2mr_control_block_for_version(
+                &cb,
+                &leaf.script,
+                &wrong_root,
+                Bip360Version::DraftV0_13_0,
+            )
+            .is_err(),
+            "corrupted root must fail in {vector_id} leaf {idx}"
+        );
+    }
+}
+
+fn verify_official_vector(v: &OfficialConstructionVector) {
+    let tree = v
+        .given
+        .script_tree
+        .as_ref()
+        .unwrap_or_else(|| panic!("valid vector {} missing scriptTree", v.id));
+
+    let mut leaves = Vec::new();
+    let computed_root = eval_official_tree(tree, &mut leaves);
+
+    let expected_leaf_hashes = v
+        .intermediary
+        .leaf_hashes
+        .as_ref()
+        .expect("valid vector missing leafHashes");
+    assert_eq!(
+        leaves.len(),
+        expected_leaf_hashes.len(),
+        "leaf count mismatch in {}",
+        v.id
+    );
+    for (idx, (leaf, exp_hex)) in leaves.iter().zip(expected_leaf_hashes).enumerate() {
+        assert_eq!(
+            hex::encode(leaf.leaf_hash),
+            *exp_hex,
+            "leaf hash mismatch in {} leaf {idx}",
+            v.id
+        );
+    }
+
+    let expected_root = decode_32(
+        v.intermediary
+            .merkle_root
+            .as_deref()
+            .expect("valid vector missing merkleRoot"),
+    );
+    assert_eq!(
+        computed_root, expected_root,
+        "merkle root mismatch in {}",
+        v.id
+    );
+
+    let spk = build_p2mr_script_pubkey(&computed_root);
+    assert_eq!(
+        hex::encode(&spk),
+        v.expected
+            .script_pubkey
+            .as_deref()
+            .expect("valid vector missing scriptPubKey"),
+        "scriptPubKey mismatch in {}",
+        v.id
+    );
+
+    let addr = generate_p2mr_address_from_merkle_root(computed_root, "bc")
+        .expect("mainnet P2MR address encoding");
+    let expected_addr = v
+        .expected
+        .bip350_address
+        .as_deref()
+        .expect("valid vector missing bip350Address");
+    assert_eq!(addr.address, expected_addr, "address mismatch in {}", v.id);
+
+    let decoded = decode_p2mr_address(&addr.address).expect("roundtrip decode");
+    assert_eq!(decoded.merkle_root, computed_root);
+    assert_eq!(decoded.hrp, "bc");
+
+    let control_blocks = v
+        .expected
+        .script_path_control_blocks
+        .as_ref()
+        .expect("valid vector missing scriptPathControlBlocks");
+    verify_official_control_blocks(&v.id, &leaves, control_blocks, computed_root);
+}
+
+#[test]
+fn bip360_official_p2mr_construction_vectors() {
+    let raw = include_str!("vectors/p2mr_construction.json");
+    let file: OfficialConstructionFile =
+        serde_json::from_str(raw).expect("parse p2mr_construction.json");
+    assert_eq!(file.version, 1);
+    assert_eq!(file.test_vectors.len(), 10);
+
+    let mut valid_count = 0usize;
+    let mut error_count = 0usize;
+
+    for v in &file.test_vectors {
+        if let Some(err_msg) = &v.expected.error {
+            assert!(
+                v.given.script_tree.is_none() || v.given.internal_pubkey.is_some(),
+                "error vector {} should have missing scriptTree or forbidden internalPubkey: {err_msg}",
+                v.id
+            );
+            error_count += 1;
+        } else {
+            verify_official_vector(v);
+            valid_count += 1;
+        }
+    }
+
+    assert_eq!(valid_count, 8);
+    assert_eq!(error_count, 2);
 }

@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "qw-btc-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "qw-chain-btc",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "qw-chain-btc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bech32",
  "hex",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "qw-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "rstest",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "qw-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "qw-risk-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bech32",
  "hex",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "qw-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.2.17",
  "qw-common",

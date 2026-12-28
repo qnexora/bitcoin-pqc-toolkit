@@ -14,10 +14,10 @@ Pure-Rust (`#![deny(unsafe_code)]`), MIT/Apache-2.0 open-source toolkit for **Bi
 
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/qw-btc-cli` | Zero-network offline CLI (`classify`, `audit-file` for CSV/TXT/`listunspent`/`listdescriptors`, `p2mr`, `benchmark`) with automatic `xprv`/`tprv` redaction |
+| `crates/qw-btc-cli` | Zero-network offline CLI (`classify`, `audit-file` for CSV/TXT/`listunspent`/`listdescriptors`, `p2mr`, `benchmark`) with BIP-380 descriptor validation (45/45 official vectors), in-batch cross-script key linkage, and automatic `xprv`/`tprv`/WIF redaction across outputs and errors |
 | `crates/qw-risk-engine` | BIP-362 (ref `v0.9.0`) output public-key exposure classifier (`bip362.rs`, with `k256` curve/parity checks and bare multisig parsing), quantum risk scorer, fee-aware migration planner, and Markdown audit reports |
-| `crates/qw-chain-btc` | Versioned BIP-360 (`v0.12.1` / `v0.13.0`) P2MR script-tree & control-block verification, BIP-341/342 `TapSighash`, BIP-340 Schnorr signing, full Legacy + BIP-144 SegWit wire serialization & deserialization |
-| `crates/qw-crypto` | Crypto-agile runtime registry: ECDSA secp256k1, BIP-340 Schnorr, ML-DSA-44/65/87 (FIPS 204), FN-DSA-512/1024 (FIPS 206 draft), SLH-DSA-SHA2-128s/256s (FIPS 205), Hybrid ECDSA+ML-DSA-65, BIP-39/HD, Argon2id+AES-256-GCM keystores |
+| `crates/qw-chain-btc` | Versioned BIP-360 (`v0.12.1` / `v0.13.0`) P2MR script-tree & control-block verification (verified against official `p2mr_construction.json` vectors), BIP-341/342 `TapSighash`, BIP-340 Schnorr signing, full Legacy + BIP-144 SegWit wire serialization & deserialization, and BIP-174 PSBT v0 codec (30/30 official vectors) |
+| `crates/qw-crypto` | Crypto-agile runtime registry: ECDSA secp256k1, BIP-340 Schnorr, ML-DSA-44/65/87 (FIPS 204), FN-DSA-512/1024 (FIPS 206 draft), SLH-DSA-SHA2-128s/256s (FIPS 205), Hybrid ECDSA+ML-DSA-65, BIP-39/HD, Argon2id+AES-256-GCM `v2` AAD-authenticated keystores (legacy `v1` read-compatible) |
 | `crates/qw-wasm` | WebAssembly (`wasm-bindgen`) bindings for `qw-crypto` signing and verification |
 | `crates/qw-common` | Shared zeroized key types, Bitcoin network identifiers, and errors |
 
@@ -35,7 +35,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ---
 
-## Quick Start (Build from Source, 100% Offline)
+## Quick Start (Build from Source, Rust 1.86+, 100% Offline)
 
 ```bash
 # Run the full test suite and strict clippy lints
@@ -59,7 +59,7 @@ cargo build --release -p qw-btc-cli
 ./target/release/qw-btc-cli p2mr build-tree 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
 
 # 4. Reproduce the 10-algorithm Bitcoin PQC benchmark locally
-./target/release/qw-btc-cli benchmark --iterations 20
+./target/release/qw-btc-cli benchmark --iterations 20 --slow-iterations 3
 ```
 
 ---
@@ -83,7 +83,7 @@ Full reproducible report: [docs/pqc-bitcoin-benchmark-2026-12.md](docs/pqc-bitco
 ## Specification Alignment & Security
 
 * **BIP-360 Audit:** [docs/bip360-alignment-audit.md](docs/bip360-alignment-audit.md) (defaults to depth-1 P2MR trees in wallet/CLI construction, while `verify_p2mr_control_block_for_version` supports both Draft `v0.12.1` depth-0 rejection and Draft `v0.13.0` depth `0..=128` execution).
-* **BIP-362 Classification:** Strictly fail-closed per BIP-362 (ref `v0.9.0`): `UNDETERMINED` (`VERIFY`) when spend history is unavailable, `OP_RETURN`, off-curve keys, pre-activation `5220{32}` (P2MR), or P2SH/P2WSH/P2MR outputs with uninspected spends; never downgrades missing data to `Safe`. Cross-checked against official BIP-362 reference vectors and `btcmigrationkit` block 975,019 mainnet samples.
+* **BIP-362 Classification:** Strictly fail-closed per BIP-362 (ref `v0.9.0`): `UNDETERMINED` (`VERIFY`) when spend history is unavailable, `OP_RETURN`, off-curve keys, pre-activation `5220{32}` (P2MR), or P2SH/P2WSH/P2MR outputs with uninspected spends; never downgrades missing data to `Safe`. Supports offline in-batch cross-script public-key `HASH160` linkage across `listunspent` and CSV audits, and is cross-checked against official BIP-362 reference vectors and `btcmigrationkit` block 975,019 mainnet samples.
 * **Memory Safety:** `#![deny(unsafe_code)]` workspace-wide; all secret keys implement `ZeroizeOnDrop` without `Debug` or `Clone`.
 * **Security Policy:** See [SECURITY.md](SECURITY.md).
 
