@@ -1,8 +1,8 @@
 # BIP-360 Conformance Audit Report
 
-> Last updated: 2026-12-22
-> Reference specifications: BIP-360 Draft `v0.12.1` & Draft `v0.13.0` (`2026-12-04`) ([official BIP text](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki))
-> Audit scope: `crates/qw-chain-btc/src/address.rs`, `crates/qw-chain-btc/src/transaction.rs`, `crates/qw-crypto/src/schnorr.rs`
+> Last updated: 2026-12-28
+> Reference specifications: BIP-360 Draft `v0.12.1` & Draft `v0.13.0` (`2026-12-04`, plus upstream `p2mr_construction.json` through `bitcoin/bips#2387`) ([official BIP text](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki))
+> Audit scope: `crates/qw-chain-btc/src/address.rs`, `crates/qw-chain-btc/src/transaction.rs`, `crates/qw-chain-btc/tests/bip360_vectors.rs`, `crates/qw-crypto/src/schnorr.rs`
 
 ---
 
@@ -16,8 +16,10 @@
 | 4 | Tagged hashes `TapLeaf` / `TapBranch` with lexicographic child sorting | Byte-exact, independently verified | `address.rs` |
 | 5 | Control block = `1 + 32 * m` bytes (no 32B internal pubkey) | Byte-exact | `address.rs` |
 | 6 | Control byte parity bit = `1` (key-path removed) | `LEAF_VERSION \| 0x01` | `address.rs` |
-| 7 | Depth-0 / depth-`m` control-block policy (`v0.12.1` vs `v0.13.0`) | Wallet/CLI defaults to depth-1 (`default_p2mr_tree`); `verify_p2mr_control_block_for_version` supports both `DraftV0_12_1` (`1..=128`) and `DraftV0_13_0` (`0..=128`) | `address.rs` |
+| 7 | Depth-0 / depth-`m` control-block policy (`v0.12.1` vs `v0.13.0`) | Wallet/CLI defaults to depth-1 (`default_p2mr_tree`); `verify_p2mr_control_block_for_version` supports both `DraftV0_12_1` (`1..=128`) and `DraftV0_13_0` (`0..=128`), including empty leaf scripts | `address.rs`, `tests/bip360_vectors.rs` |
 | 8 | Decode rejects SegWit v1 (Taproot) and non-32-byte programs | Verified by unit tests | `address.rs` |
+| 9 | Native SegWit v2 signing guards & depth-aware weight math | `p2mr_xonly_key` validates on-curve compressed secp256k1 points; `sign_p2mr_input` rejects non-empty `script_sig` (BIP-141) and verifies the Merkle proof against the spent `scriptPubKey` before signing; `build_unsigned_transaction_with_depth` models exact weight for depths `1..=128` | `address.rs`, `transaction.rs` |
+| 10 | Official `p2mr_construction.json` vectors | All 8 valid construction trees (depth-0 single leaf, mixed leaf versions `0xFA`, Lightning contract, 2-leaf, two 3-leaf asymmetric variants, duplicate leaves, empty leaf script) + 2 error vectors verified byte-for-byte | `tests/bip360_vectors.rs` |
 
 ---
 
@@ -55,6 +57,14 @@
   2. Preserved backward compatibility: `verify_p2mr_control_block` defaults to `DraftV0_12_1` (rejecting depth-0), and wallet/CLI tree construction keeps depth-1 (`default_p2mr_tree`) as the safe default across both draft versions.
   3. Added boundary tests covering `depth = 0`, `depth = 1`, `depth = 128` (max valid), and `depth = 129` (rejected under all versions).
 
+### D6. Signing Input Validation, Depth-Aware Fee Estimation, and Official Upstream Vectors (2026-12-27 / 2026-12-28)
+
+- **Hardening:**
+  1. `p2mr_xonly_key` validates compressed secp256k1 keys as real points on the curve (`k256`), rejecting off-curve inputs before leaf script construction.
+  2. `sign_p2mr_input` enforces BIP-141 empty `script_sig` on native P2MR inputs, validates the prevout `OP_2 <32B>` `scriptPubKey`, and verifies the supplied `MerkleProof` against the committed Merkle root before computing `TapSighash` and writing witness items.
+  3. Fee estimation in `build_unsigned_transaction` / `build_unsigned_transaction_with_depth` uses the actual BIP-340 Schnorr script-path witness size across explicit Merkle depths `1..=128`.
+- **Official Vector Verification:** Ingested `bip-0360/ref-impl/common/tests/data/p2mr_construction.json` from `bitcoin/bips` (including `p2mr_empty_leaf_script` added in `bitcoin/bips#2387`) in `crates/qw-chain-btc/tests/bip360_vectors.rs`; all leaf hashes, Merkle roots, `scriptPubKey`s, `bc1z` Bech32m addresses, and control blocks match byte-for-byte.
+
 ---
 
 ## 3. Honest Boundaries & Open Observations
@@ -62,5 +72,5 @@
 | # | Item | Status / Boundary |
 |---|---|---|
 | O1 | Optional BIP-341 annex (`0x50`) | Not implemented; does not block standard script-path spends. |
-| O2 | Upstream `P2MR_construction.json` test vectors | Official URL returned 404 during initial audit; verified via spec address roundtrip + independent Python `hashlib` computations. Full upstream vector ingestion is planned once finalized in `bitcoin/bips`. |
-| O3 | Live node acceptance | BIP-360 is not activated on Bitcoin mainnet or official signet. Cross-network testing against independent PQC testnets (e.g., BTQ `v0.5.0-testnet`) requires protocol-diff validation. |
+| O2 | Upstream `p2mr_construction.json` test vectors | **Verified** in `crates/qw-chain-btc/tests/bip360_vectors.rs` (`8/8` valid construction trees + `2` error cases, including `p2mr_empty_leaf_script`). Spend-path vector execution remains tracked upstream (`bitcoin/bips#2396`). |
+| O3 | Live node acceptance & P2MR PSBT extensions | BIP-360 is not activated on Bitcoin mainnet or official signet. Dedicated P2MR PSBT field drafts (`bip-p2mr-psbt`) remain unassigned; our BIP-174 PSBT v0 codec preserves unknown extension keys losslessly until field numbers are assigned. |

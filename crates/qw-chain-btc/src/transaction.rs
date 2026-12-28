@@ -44,7 +44,7 @@ pub struct TxInput {
 }
 
 /// A transaction output.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxOutput {
     /// Value in satoshis.
     pub value: u64,
@@ -655,26 +655,26 @@ pub fn txid_display_hex(txid: &[u8; 32]) -> String {
     hex::encode(bytes)
 }
 
-/// Strict wire cursor for zero-unsafe Bitcoin transaction deserialization.
-struct WireReader<'a> {
+/// Strict wire cursor for zero-unsafe Bitcoin transaction and PSBT deserialization.
+pub(crate) struct WireReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }
 
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], ChainError> {
+    pub(crate) fn read_exact(&mut self, len: usize) -> Result<&'a [u8], ChainError> {
         let end = self
             .pos
             .checked_add(len)
@@ -691,11 +691,11 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, ChainError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, ChainError> {
         Ok(self.read_exact(1)?[0])
     }
 
-    fn read_u16_le(&mut self) -> Result<u16, ChainError> {
+    pub(crate) fn read_u16_le(&mut self) -> Result<u16, ChainError> {
         let bytes: [u8; 2] = self
             .read_exact(2)?
             .try_into()
@@ -703,7 +703,7 @@ impl<'a> WireReader<'a> {
         Ok(u16::from_le_bytes(bytes))
     }
 
-    fn read_u32_le(&mut self) -> Result<u32, ChainError> {
+    pub(crate) fn read_u32_le(&mut self) -> Result<u32, ChainError> {
         let bytes: [u8; 4] = self
             .read_exact(4)?
             .try_into()
@@ -711,7 +711,7 @@ impl<'a> WireReader<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
 
-    fn read_u64_le(&mut self) -> Result<u64, ChainError> {
+    pub(crate) fn read_u64_le(&mut self) -> Result<u64, ChainError> {
         let bytes: [u8; 8] = self
             .read_exact(8)?
             .try_into()
@@ -719,8 +719,7 @@ impl<'a> WireReader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    /// Read a strictly canonical Bitcoin `CompactSize` integer.
-    fn read_varint(&mut self) -> Result<usize, ChainError> {
+    pub(crate) fn read_varint_u64(&mut self) -> Result<u64, ChainError> {
         let prefix = self.read_u8()?;
         let val: u64 = match prefix {
             0..=0xFC => u64::from(prefix),
@@ -752,6 +751,12 @@ impl<'a> WireReader<'a> {
                 v
             }
         };
+        Ok(val)
+    }
+
+    /// Read a strictly canonical Bitcoin `CompactSize` integer bounded by remaining wire bytes.
+    pub(crate) fn read_varint(&mut self) -> Result<usize, ChainError> {
+        let val = self.read_varint_u64()?;
         let as_usize = usize::try_from(val)
             .map_err(|_| ChainError::TransactionBuild("CompactSize exceeds usize".into()))?;
         if as_usize > self.remaining() {
@@ -763,7 +768,7 @@ impl<'a> WireReader<'a> {
         Ok(as_usize)
     }
 
-    fn read_var_bytes(&mut self) -> Result<Vec<u8>, ChainError> {
+    pub(crate) fn read_var_bytes(&mut self) -> Result<Vec<u8>, ChainError> {
         let len = self.read_varint()?;
         Ok(self.read_exact(len)?.to_vec())
     }
@@ -779,6 +784,22 @@ impl<'a> WireReader<'a> {
 /// Returns `ChainError::TransactionBuild` if the wire bytes are truncated,
 /// non-canonical, or structurally malformed.
 pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
+    deserialize_transaction_inner(data, false)
+}
+
+/// Deserialize a strictly unsigned non-witness transaction as required by
+/// BIP-174 `PSBT_GLOBAL_UNSIGNED_TX` (`0x00`): parses strictly in legacy
+/// non-witness format (permitting zero inputs and/or zero outputs for
+/// in-progress PSBT construction states) and rejects any non-empty input
+/// `scriptSig`.
+pub(crate) fn deserialize_unsigned_legacy_tx(data: &[u8]) -> Result<Transaction, ChainError> {
+    deserialize_transaction_inner(data, true)
+}
+
+fn deserialize_transaction_inner(
+    data: &[u8],
+    psbt_unsigned_legacy: bool,
+) -> Result<Transaction, ChainError> {
     if data.len() < 10 {
         return Err(ChainError::TransactionBuild("data too short".into()));
     }
@@ -786,8 +807,9 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
     let mut reader = WireReader::new(data);
     let version = reader.read_u32_le()?;
 
-    // Detect BIP-144 SegWit marker (0x00) + flag (0x01)
-    let has_witness = if reader.peek() == Some(0x00) {
+    // BIP-174 unsigned transactions MUST be parsed strictly in legacy
+    // non-witness format (0x00 after version means 0 inputs, NOT SegWit marker).
+    let has_witness = if !psbt_unsigned_legacy && reader.peek() == Some(0x00) {
         let _marker = reader.read_u8()?;
         let flag = reader.read_u8()?;
         if flag != 0x01 {
@@ -801,13 +823,13 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
     };
 
     let input_count = reader.read_varint()?;
-    if input_count == 0 {
+    if !psbt_unsigned_legacy && input_count == 0 {
         return Err(ChainError::TransactionBuild(
             "transaction must contain at least one input".into(),
         ));
     }
     let mut inputs = Vec::with_capacity(input_count);
-    for _ in 0..input_count {
+    for idx in 0..input_count {
         let mut txid_bytes: [u8; 32] = reader
             .read_exact(32)?
             .try_into()
@@ -815,6 +837,12 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
         txid_bytes.reverse(); // wire (little-endian) -> display (big-endian)
         let vout = reader.read_u32_le()?;
         let script_sig = reader.read_var_bytes()?;
+        if psbt_unsigned_legacy && !script_sig.is_empty() {
+            return Err(ChainError::TransactionBuild(format!(
+                "BIP-174 unsigned transaction input #{idx} must have an empty scriptSig (got {} bytes)",
+                script_sig.len()
+            )));
+        }
         let sequence = reader.read_u32_le()?;
         inputs.push(TxInput {
             txid: hex::encode(txid_bytes),
@@ -826,7 +854,7 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
     }
 
     let output_count = reader.read_varint()?;
-    if output_count == 0 {
+    if !psbt_unsigned_legacy && output_count == 0 {
         return Err(ChainError::TransactionBuild(
             "transaction must contain at least one output".into(),
         ));
@@ -875,10 +903,9 @@ pub fn deserialize_transaction(data: &[u8]) -> Result<Transaction, ChainError> {
     })
 }
 
-/// Encode a Bitcoin `CompactSize` (varint) length prefix.
+/// Encode a Bitcoin `CompactSize` (varint) `u64` prefix.
 #[allow(clippy::cast_possible_truncation)]
-fn encode_varint(buf: &mut Vec<u8>, value: usize) {
-    let v = value as u64;
+pub(crate) fn encode_varint_u64(buf: &mut Vec<u8>, v: u64) {
     if v < 0xFD {
         buf.push(v as u8);
     } else if v <= 0xFFFF {
@@ -891,6 +918,11 @@ fn encode_varint(buf: &mut Vec<u8>, value: usize) {
         buf.push(0xFF);
         buf.extend_from_slice(&v.to_le_bytes());
     }
+}
+
+/// Encode a Bitcoin `CompactSize` (varint) length prefix.
+pub(crate) fn encode_varint(buf: &mut Vec<u8>, value: usize) {
+    encode_varint_u64(buf, value as u64);
 }
 
 #[cfg(test)]

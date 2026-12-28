@@ -134,10 +134,10 @@ pub fn tapbranch_hash(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 ///   `qw_crypto::provider::hybrid`), so the ECDSA component is the first 33
 ///   bytes and is used here: only the secp256k1 component can satisfy the
 ///   `OP_CHECKSIG` leaf on today's Bitcoin.
-/// * Everything else (Ed25519, ML-DSA, FN-DSA, SLH-DSA) — BIP-360 Draft
-///   0.11.0 defines no post-quantum signature opcodes, so no spendable leaf
-///   script exists for these keys; returns an honest error instead of
-///   fabricating a script.
+/// * Everything else (Ed25519, ML-DSA, FN-DSA, SLH-DSA) — BIP-360 (Draft
+///   v0.12.1 / v0.13.0) defines no post-quantum signature opcodes, so no
+///   spendable leaf script exists for these keys; returns an honest error
+///   instead of fabricating a script.
 ///
 /// # Errors
 /// Returns `ChainError::Address` for non-secp256k1 algorithms and for
@@ -156,7 +156,7 @@ pub fn p2mr_xonly_key(public_key: &PublicKey) -> Result<[u8; 32], ChainError> {
         }
         other => {
             return Err(ChainError::Address(format!(
-                "cannot generate a P2MR address from a {other} key: BIP-360 (Draft 0.11.0) only \
+                "cannot generate a P2MR address from a {other} key: BIP-360 only \
                  defines the `<x-only pubkey> OP_CHECKSIG` leaf script for secp256k1; \
                  post-quantum signature opcodes are deferred to a future BIP, so real P2MR \
                  spends with {other} keys are impossible until Bitcoin adopts them"
@@ -170,8 +170,8 @@ pub fn p2mr_xonly_key(public_key: &PublicKey) -> Result<[u8; 32], ChainError> {
 
 /// Build the BIP-360 spec-form P2MR leaf script:
 /// `<32-byte x-only pubkey> OP_CHECKSIG`, i.e. `0x20 || xonly || 0xAC`
-/// (34 bytes). This is the leaf script used throughout the BIP-360 Draft
-/// 0.11.0 text and its official `p2mr_construction.json` test vectors.
+/// (34 bytes). This is the leaf script used throughout the BIP-360 text and
+/// its official `p2mr_construction.json` test vectors.
 #[must_use]
 pub fn build_checksig_leaf_script(xonly_pubkey: &[u8; 32]) -> Vec<u8> {
     let mut script = Vec::with_capacity(1 + 32 + 1);
